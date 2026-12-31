@@ -1,0 +1,12 @@
+// Walking generated from normative joint-angle curves (degrees over one stride, 0 = heel strike).
+import { DEG, lerp } from '../core/math.js';
+/** periodic Catmull-Rom through [phase, value] keys */
+export function cyc(keys) { const n = keys.length; return t => { t -= Math.floor(t); let i = 0; while (i < n - 1 && keys[i + 1][0] <= t) i++; const P = k => { const m = ((k % n) + n) % n; return [keys[m][0] + Math.floor(k / n), keys[m][1]]; }; const a = P(i - 1), b = P(i), c = P(i + 1), d = P(i + 2), u = (t - b[0]) / (c[0] - b[0]), m1 = (c[1] - a[1]) / (c[0] - a[0]) * (c[0] - b[0]), m2 = (d[1] - b[1]) / (d[0] - b[0]) * (c[0] - b[0]), u2 = u * u, u3 = u2 * u; return (2 * u3 - 3 * u2 + 1) * b[1] + (u3 - 2 * u2 + u) * m1 + (-2 * u3 + 3 * u2) * c[1] + (u3 - u2) * m2; }; }
+const HIP = cyc([[0, 28], [.12, 23], [.3, 6], [.5, -11], [.6, -5], [.74, 18], [.87, 31]]), KNEE = cyc([[0, 4], [.12, 17], [.28, 9], [.4, 5], [.5, 12], [.6, 36], [.71, 60], [.84, 30], [.94, 5]]), ANK = cyc([[0, 1], [.07, -6], [.25, 5], [.44, 10], [.55, -4], [.62, -18], [.74, -3], [.87, 2]]), TOE = cyc([[0, 12], [.1, 0], [.4, 0], [.55, 28], [.62, 18], [.72, 2], [.9, 8]]);
+export const WALK = { stance: .62, strideLen: v => lerp(.75, 1.62, Math.min(1, v / 1.9)) };
+export function sampleWalk(p, phase, v, fem = 0) {
+  const a = Math.min(1, .45 + v * .42), c = Math.cos(phase * 6.2832), s = Math.sin(phase * 6.2832);
+  for (const [k, o] of [['L', 0], ['R', .5]]) { const t = phase + o; p['hipF' + k] = (HIP(t) * a + 2) * DEG; p['knF' + k] = (KNEE(t) * lerp(.75, 1, a)) * DEG; p['anF' + k] = ANK(t) * a * DEG; p['toF' + k] = TOE(t) * a * DEG; const ar = Math.cos((t + .5) * 6.2832); p['shF' + k] = (ar * 21 * a - 3) * DEG; p['shA' + k] = (8 - fem) * DEG; p['shR' + k] = -10 * DEG; p['elF' + k] = (20 + 12 * a + ar * 11 * a) * DEG; p['hipA' + k] = (1.5 - fem * 1.5) * DEG; p['hipR' + k] = 5 * DEG; p['pron' + k] = 14 * DEG; p['wrF' + k] = -4 * ar * DEG; p['curl' + k] = .36; }
+  const list = Math.sin((phase + .08) * 6.2832); // pelvic list drops the swing side; trunk counter-rotates
+  p.pY = -c * 5 * a * DEG; p.pR = -list * (2.6 + fem * 2.4) * a * DEG; p.px = Math.sin((phase - .06) * 6.2832) * .021 * a * (1 + fem * .3); p.pP = 3 * a * DEG; p.spP = 0; p.spR = list * (1.6 + fem * 1.4) * a * DEG; p.chY = c * 8 * a * DEG; p.chR = list * 1.4 * a * DEG; p.chP = -1 * DEG; p.nkY = -c * 1.6 * a * DEG; p.hdY = -c * 1.4 * a * DEG; p.nkP = 5 * DEG; p.hdP = (-3 + Math.cos(phase * 12.566) * 1.2 * a) * DEG; void s; return p;
+}

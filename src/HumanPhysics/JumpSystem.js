@@ -1,0 +1,10 @@
+// Jump: anticipation crouch, ballistic flight, air pose and a landing that compresses in proportion to impact speed.
+import { DEG, clamp, ss } from '../core/math.js';
+export class JumpSystem {
+  constructor() { this.t = -1; this.land = 0; this.landV = 0; this.air = 0; this.crouch = 0; }
+  request(m) { if (this.t < 0 && m.grounded) { this.t = 0; this.power = m.height ?? .5; } }
+  update(dt, m) { if (this.t >= 0) { this.t += dt; if (this.t > .13) { this.t = -1; const s = Math.hypot(m.vel.x, m.vel.z); m.vel.y = Math.sqrt(2 * 9.81 * (.42 + Math.min(.25, s * .04))) * (m.surface === 'mud' ? .7 : 1); m.grounded = false; m.launched = .12; } }
+    if (!m.grounded) this.air += dt; if (m.justLanded) { this.landV = -m.impactV; this.land = 1; m.justLanded = false; } if (m.grounded && this.land <= 0) this.air = 0; const want = this.t >= 0 ? ss(0, .12, this.t) : 0; this.crouch += (Math.max(want, this.land > 0 ? clamp(this.landV / 7) * Math.sin(Math.PI * clamp(1 - this.land)) * 1.15 : 0) - this.crouch) * (1 - Math.exp(-22 * dt)); if (this.land > 0) { this.land -= dt * (3.6 - clamp(this.landV / 9) * 1.6); if (this.land <= 0) this.air = 0; } }
+  apply(p, m) { const c = this.crouch; if (c > .01) for (const s of ['L', 'R']) { p['hipF' + s] += c * 62 * DEG; p['knF' + s] += c * 88 * DEG; p['anF' + s] += c * 26 * DEG; p['shF' + s] += (this.t >= 0 ? -45 : 25) * c * DEG; p['shA' + s] += c * 14 * DEG; p['elF' + s] += c * 20 * DEG; } p.pP += c * 26 * DEG; p.chP += c * 8 * DEG; p.hdP -= c * 18 * DEG;
+    if (!m.grounded) { const a = ss(0, .14, this.air), up = clamp(m.vel.y / 3, -1, 1), run = clamp(Math.hypot(m.vel.x, m.vel.z) / 4); const L = [30 + 22 * run + up * 8, 46 + 20 * run], R = [12 - 22 * run + up * 4, 40 + 25 * run]; const mix = (k, v) => { p[k] += (v * DEG - p[k]) * a; }; mix('hipFL', L[0]); mix('knFL', L[1] - (1 - up) * 10); mix('hipFR', R[0]); mix('knFR', R[1] - (1 - up) * 8); mix('anFL', -14); mix('anFR', -22); for (const s of ['L', 'R']) { mix('shF' + s, (s === 'L' ? -14 : 34) * run + 18 + up * 24); mix('shA' + s, 34 - up * 10); mix('elF' + s, 48); } mix('pP', 6 + run * 8); mix('chP', 4 - up * 6); } }
+}

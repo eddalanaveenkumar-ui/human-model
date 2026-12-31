@@ -1,0 +1,7 @@
+// Tileable 2D noise fields for the fabric pictures.
+import { rng } from '../core/math-lite.js';
+
+/** tileable value noise on the unit square, `n` cells per side */
+export function tileNoise(seed, n) { const R = rng(seed), g = Float32Array.from({ length: n * n }, R); return (u, v) => { const x = u * n, y = v * n, i = Math.floor(x), j = Math.floor(y); let a = x - i, b = y - j; a = a * a * (3 - 2 * a); b = b * b * (3 - 2 * b); const I = ((i % n) + n) % n, J = ((j % n) + n) % n * n, I1 = (I + 1) % n, J1 = (J + n) % (n * n); return (g[J + I] * (1 - a) + g[J + I1] * a) * (1 - b) + (g[J1 + I] * (1 - a) + g[J1 + I1] * a) * b; }; }
+/** tileable cellular noise: fills out[0] = nearest, out[1] = second nearest distance (cell units), out[2] = cell id 0..1 */
+export function tileCells(seed, n) { const R = rng(seed), px = Float32Array.from({ length: n * n }, () => .12 + R() * .76), py = Float32Array.from({ length: n * n }, () => .12 + R() * .76), id = Float32Array.from({ length: n * n }, R); return (u, v, out) => { const x = u * n, y = v * n, i = Math.floor(x), j = Math.floor(y); let a = 9, b = 9, c = 0; for (let q = -1; q < 2; q++) for (let p = -1; p < 2; p++) { const k = (((j + q) % n + n) % n) * n + ((i + p) % n + n) % n, dx = i + p + px[k] - x, dy = j + q + py[k] - y, d = dx * dx + dy * dy; if (d < a) { b = a; a = d; c = id[k]; } else if (d < b) b = d; } out[0] = Math.sqrt(a); out[1] = Math.sqrt(b); out[2] = c; return out; }; }
