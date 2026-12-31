@@ -3,6 +3,7 @@ import './skinning.js';
 import { rng, clamp } from '../core/math.js';
 import { hairAtlas } from './Groom.js';
 import { background } from '../core/background.js';
+import { createFacialUniforms, FACIAL_VERTEX_PARS, FACIAL_VERTEX_BODY } from './FacialShader.js';
 
 export const NOISE = `
 float h31(vec3 p){p=fract(p*.3183099+.1);p*=17.0;return fract(p.x*p.y*p.z*(p.x+p.y+p.z));}
@@ -12,7 +13,18 @@ float sst(float a,float b,float x){return smoothstep(a,b,x);}`;
 // every character surface runs the same vertex code: skinning + muscle flex + inflation, so skin and clothes move as one
 const VERT_HEAD = `attribute vec3 aRest;attribute vec4 aMus;uniform vec4 uFlexL,uFlexR;varying vec3 vRest;varying vec3 vRestN;\n`;
 const VERT_BODY = `\nvRest=aRest;vRestN=objectNormal;transformed+=objectNormal*dot(aMus,position.x>0.?uFlexL:uFlexR);\n`;
-const patchVert = (sh, U) => { Object.assign(sh.uniforms, U); sh.vertexShader = VERT_HEAD + sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>' + VERT_BODY); };
+// part 0 is the skin cage; parts 1/2 are oral meshes with their own CPU/rig path.
+// Other materials keep the original vertex patch and never pay for facial math.
+const patchVert = (sh, U, part = -1, facial = false) => {
+  const { facialU, ...uniforms } = U; Object.assign(sh.uniforms, uniforms);
+  let head = VERT_HEAD, body = VERT_BODY;
+  if (part >= 0 && facialU) {
+    for (const [k, v] of Object.entries(facialU)) sh.uniforms[k] = v;
+    sh.uniforms.uFacePart = { value: part };
+  }
+  if (part === 0 && facial) { head += FACIAL_VERTEX_PARS; body += FACIAL_VERTEX_BODY; }
+  sh.vertexShader = head + sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>' + body);
+};
 
 /** wrap lighting + red terminator + back-scatter through thin parts (ears, nostrils, fingers) */
 const SSS_PARS = `#include <lights_physical_pars_fragment>
@@ -54,7 +66,8 @@ function makePores() {                       // tileable micro-relief: pores + f
 
 /** @param base reuse the uniforms of another set, @param lite simplified shaders for people in the middle distance and beyond */
 export function makeMaterials(base = null, lite = false) {
-  const flex = base?.flex || { uFlexL: { value: new THREE.Vector4(0, 0, 0, 0) }, uFlexR: { value: new THREE.Vector4(0, 0, 0, 0) } };
+  const flex = base?.flex || { uFlexL: { value: new THREE.Vector4(0, 0, 0, 0) }, uFlexR: { value: new THREE.Vector4(0, 0, 0, 0) }, facialU: createFacialUniforms() };
+  if (!flex.facialU) flex.facialU = createFacialUniforms();
   const bend = base?.bend || { uBendL: { value: new THREE.Vector4() }, uBendR: { value: new THREE.Vector4() } }; // elbow, knee, hip, shoulder in radians
   const skinU = base?.skinU || { ...flex, uMask: { value: null }, uPore: { value: poreTile() }, uFace: { value: faceTile() }, uGain: { value: new THREE.Vector3(1, 1, 1) }, uTone: { value: new THREE.Color() }, uHair: { value: new THREE.Color() }, uBeard: { value: new THREE.Color() }, uSSS: { value: .7 },
     uP1: { value: new THREE.Vector4() }, /* freckles, spots, redness, pores */ uP2: { value: new THREE.Vector4() }, /* oil, veins, bodyHair, makeup */ uP3: { value: new THREE.Vector4() }, /* scalp shade, beard shade, wet, old */
@@ -62,7 +75,7 @@ export function makeMaterials(base = null, lite = false) {
   const skin = new THREE.MeshPhysicalMaterial({ roughness: .5, ior: 1.4, specularIntensity: .85, sheen: .25, sheenRoughness: .5, sheenColor: new THREE.Color('#7a4a3c'), clearcoat: .06, clearcoatRoughness: .4 });
   if (lite) { skin.sheen = 0; skin.clearcoat = 0; } skin.customProgramCacheKey = () => 'skin' + lite;
   skin.onBeforeCompile = sh => {
-    patchVert(sh, skinU); sh.vertexShader = 'attribute float aSex;attribute vec2 aCav;varying float vSex;varying vec2 vCav;\n' + sh.vertexShader.replace('vRest=aRest;', 'vRest=aRest;vSex=aSex;vCav=aCav;');
+    patchVert(sh, skinU, 0, !lite); sh.vertexShader = 'attribute float aSex;attribute vec2 aCav;varying float vSex;varying vec2 vCav;\n' + sh.vertexShader.replace('vRest=aRest;', 'vRest=aRest;vSex=aSex;vCav=aCav;');
     sh.fragmentShader = sh.fragmentShader.replace('#include <common>', `#include <common>
 uniform sampler2D uMask,uPore,uFace;float gPore=0.;uniform vec3 uGain,uTone,uHair,uBeard,uLip,uBase,uBaseCol,uBaseCol2;uniform vec4 uP1,uP2,uP3;uniform int uMode;uniform float uFemale;uniform vec3 uColF,uColM;varying vec3 vRestN;varying float vSex;varying vec2 vCav;uniform float uMel,uSeed;
 float gCloth=0.;float gLip=0.;float gAO=1.;float gH=0.;float gOil=0.;float gTear=0.;${NOISE}
@@ -197,8 +210,9 @@ diffuseColor.rgb*=mix(1.,2.5,ir*(1.-smoothstep(.07,.11,r))*smoothstep(.036,.045,
   const cornea = new THREE.MeshPhysicalMaterial({ color: 0x000000, roughness: .05, ior: 1.45, clearcoat: 1, clearcoatRoughness: .05, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, envMapIntensity: 1.25 });
   cornea.onBeforeCompile = sh => { patchVert(sh, flex); sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec3 vRest;').replace('#include <map_fragment>', `if(!(${DISC}))discard;`); };
   cornea.customProgramCacheKey = () => 'cornea';
-  const gum = new THREE.MeshPhysicalMaterial({ roughness: .3, clearcoat: .6 }); gum.onBeforeCompile = sh => patchVert(sh, flex); gum.customProgramCacheKey = () => 'gum';
+  const gum = new THREE.MeshPhysicalMaterial({ roughness: .3, clearcoat: .6 }); gum.onBeforeCompile = sh => patchVert(sh, flex, 1); gum.customProgramCacheKey = () => 'gum';
+  const tongue = gum.clone(); tongue.onBeforeCompile = sh => patchVert(sh, flex, 2); tongue.customProgramCacheKey = () => 'tongueGum';
   /** one bare material per clothes shader, for compiling ahead of time */
   cloth.kinds = () => { const T = new THREE.DataTexture(new Uint8Array(4), 1, 1); return ['cloth', 'clothn', 'shoes', 'shoesn', 'skirt'].map(key => { const m = cloth({ key }); if (key !== 'skirt') { m.map = T; if (/n$/.test(key)) m.normalMap = T; } return m; }).concat(Object.assign(card(), { map: T })); };
-  return { bend, skin, skinU, cloth, hair, hairThin, hairU, strand, card, eye, eyeU, cornea, gum, flex };
+  return { bend, skin, skinU, cloth, hair, hairThin, hairU, strand, card, eye, eyeU, cornea, gum, tongue, flex, facialU: flex.facialU };
 }

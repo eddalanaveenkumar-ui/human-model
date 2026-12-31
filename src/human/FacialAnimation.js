@@ -1,0 +1,622 @@
+import { V3, Q4, clamp, lerp, ss, damp, rotX, rotY, rotZ } from '../core/math.js';
+import { BufferAttribute, BufferGeometry } from 'three';
+import { MeshBVH } from 'three-mesh-bvh';
+import { textToVisemes, normalizeTimeline, getViseme, DEFAULT_SPEECH_TEXT } from './Visemes.js';
+import { updateFacialUniforms } from './FacialShader.js';
+
+export const FACIAL_DEFAULTS = Object.freeze({
+  jawExcursion: 1,
+  masticationTension: .72,
+  lipArticulation: 1,
+  cheekElasticity: .78,
+  tongueMobility: 1,
+  coarticulation: .68,
+  asymmetry: .08,
+  jawInertia: .72,
+  collisionClearance: .0012, // metres; converted to decimetres at the mesh boundary
+});
+
+const TARGET_FIELDS = [
+  'jaw', 'round', 'protrude', 'spread', 'press', 'upperRaise', 'lowerDrop', 'lowerRoll', 'labiodental',
+  'corner', 'cornerUp', 'cheekCompression', 'cheekPuff', 'cheekStretch',
+  'tongueTip', 'tongueBlade', 'tongueDorsum', 'tongueRoot', 'tongueProtrude', 'tongueRetract',
+  'tongueGroove', 'tongueBunch', 'tongueLateral', 'masseter', 'temporalis', 'pterygoid', 'digastric',
+  'voiced', 'plosive', 'fricative', 'nasal', 'vowel', 'energy', 'stress', 'activity',
+];
+const STATE_FIELDS = [
+  'jaw', 'jawVelocity', 'protrusion', 'lateral', 'wide',
+  'round', 'protrude', 'spread', 'press', 'upperRaise', 'lowerDrop', 'lowerRoll', 'labiodental',
+  'cornerL', 'cornerR', 'cornerUpL', 'cornerUpR', 'cheekCompression', 'cheekPuff', 'cheekStretch', 'nasolabial',
+  'masseter', 'temporalis', 'pterygoid', 'digastric', 'suprahyoid',
+  'tongueTip', 'tongueBlade', 'tongueDorsum', 'tongueRoot', 'tongueProtrude', 'tongueRetract',
+  'tongueGroove', 'tongueBunch', 'tongueLateral', 'throat', 'energy', 'stress',
+  'headNod', 'browAccent', 'blink', 'closure', 'release', 'activity', 'asymL', 'asymR',
+];
+const blank = () => Object.fromEntries(STATE_FIELDS.map(k => [k, 0]));
+const targetBlank = () => Object.fromEntries([...TARGET_FIELDS, 'closure', 'release'].map(k => [k, 0]));
+const copyInto = (out, a, scale = 1) => { for (const k of Object.keys(out)) out[k] = (a[k] || 0) * scale; return out; };
+const mixInto = (out, a, b, t) => { for (const k of Object.keys(out)) out[k] = lerp(a[k] || 0, b[k] || 0, t); return out; };
+const hash = (seed, n) => { const x = Math.sin(seed * 127.1 + n * 311.7) * 43758.5453; return x - Math.floor(x); };
+
+function rawTarget(viseme, energy = .55, stress = .5, out = targetBlank()) {
+  copyInto(out, viseme);
+  out.energy = energy; out.stress = stress; out.activity = 1;
+  return out;
+}
+
+/**
+ * Soft oral clearance in decimetre rest space. The constraints are deliberately
+ * conservative: contact is allowed, penetration is not. They run after articulation,
+ * so a large dorsum lift or tip protrusion cannot push the tongue through a tooth.
+ * `p` is mutated as [x, y, z] in decimetres.
+ */
+export function constrainTonguePoint(p, s, options = {}) {
+  const clearance = (options.collisionClearance ?? .0012) * 10;
+  // This conservative envelope contains the complete neutral tongue. In particular,
+  // do not use a fixed lower-incisor plane here: the real tooth proxy below is what
+  // resolves front-of-mouth contact without moving the rest mesh.
+  const margin = Math.min(clearance, .008), z = p[2];
+  const proxy = options.proxy;
+  // A neutral vertex is already in its authored, collision-safe pose. Do not let a
+  // conservative proxy or a broad envelope move it merely because clearance is on.
+  if (proxy?.restPoint) {
+    const r = proxy.restPoint;
+    if (Math.abs(p[0] - r[0]) + Math.abs(p[1] - r[1]) + Math.abs(p[2] - r[2]) < 1e-7) return p;
+  }
+  if (p[1] > 6.735 - margin) p[1] = 6.735 - margin;
+  if (p[1] < 6.275 + margin) p[1] = 6.275 + margin;
+  const sideLimit = .270 - margin;
+  if (Math.abs(p[0]) > sideLimit) p[0] = Math.sign(p[0]) * sideLimit;
+  // A sealed/labiodental mouth keeps the tongue behind the lip/tooth plane. An open
+  // jaw gives the tip a little more room instead of pushing it through the lips.
+  let lipZ = 1.417 + clamp(s.jaw || 0) * .075;
+  if ((s.press || 0) > .15) lipZ -= .12 * clamp(s.press);
+  if ((s.labiodental || 0) > .2) lipZ = Math.min(lipZ, 1.25 + .04 * clamp(s.jaw || 0));
+  if (z > 1.05 && p[2] > lipZ - margin) p[2] = lipZ - margin;
+  // A tooth proxy stores a closest point, an outward normal and a rest-safe limit.
+  // The limit never exceeds the neutral signed distance, so contact is allowed but
+  // articulation cannot drive the tongue through the tooth surface.
+  if (proxy) {
+    const q = proxy.point, n = proxy.normal;
+    const dist = (p[0] - q[0]) * n[0] + (p[1] - q[1]) * n[1] + (p[2] - q[2]) * n[2];
+    const safe = proxy.safe ?? Math.min(proxy.rest ?? clearance, clearance);
+    if (dist < safe) {
+      const push = safe - dist;
+      p[0] += n[0] * push; p[1] += n[1] * push; p[2] += n[2] * push;
+    }
+  }
+  return p;
+}
+
+/** Articulate one tongue point in decimetres, then enforce the oral constraints. */
+export function deformTonguePoint(p, s, options = {}) {
+  const mobility = options.tongueMobility ?? 1, scale = options.stateScaled ? 1 : mobility, jawScale = options.jawMobility ?? (options.stateScaled ? mobility : scale), x = p[0], y = p[1], z = p[2], v = k => s[k] || 0;
+  const tip = ss(1.08, 1.34, z), blade = ss(.94, 1.16, z) * (1 - ss(1.28, 1.40, z));
+  const dorsum = ss(.76, 1.00, z) * (1 - ss(1.14, 1.30, z)), root = 1 - ss(.70, .92, z);
+  const side = x < 0 ? -1 : 1, lateral = clamp(Math.abs(x) / .25);
+  const lift = v('tongueTip') * tip * .055 + v('tongueBlade') * blade * .040 + v('tongueDorsum') * dorsum * .050 + v('tongueRoot') * root * .035;
+  const flatten = Math.max(0, v('jaw')) * .025 * (.30 + .70 * (1 - tip));
+  p[1] = y + lift * mobility - flatten * jawScale;
+  p[2] = z + (v('tongueProtrude') * tip * .065 - v('tongueRetract') * root * .040) * mobility;
+  p[0] = x + v('tongueLateral') * .025 * side * (.30 + .70 * tip) * mobility;
+  // A central groove with raised lateral walls is a cup, not a uniform tongue scale.
+  const groove = v('tongueGroove') * mobility * Math.max(tip, blade * .70);
+  p[1] += groove * (lateral * .028 - (1 - lateral) * .018);
+  p[0] -= side * groove * Math.abs(x) * .06 * tip;
+  p[1] += v('tongueBunch') * .025 * dorsum * mobility;
+  return options.articulateOnly ? p : constrainTonguePoint(p, s, options);
+}
+
+// Invert a row-major 3x3 skinning Jacobian. The oral solver uses this to turn a
+// world-space clearance push back into a displacement of the unskinned tongue cage.
+function inverse3(m, out) {
+  const a = m[0], b = m[1], c = m[2], d = m[3], e = m[4], f = m[5], g = m[6], h = m[7], i = m[8];
+  const A = e * i - f * h, B = c * h - b * i, C = b * f - c * e, det = a * A + d * B + g * C;
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-10) return false;
+  const id = 1 / det;
+  out[0] = A * id; out[1] = B * id; out[2] = C * id;
+  out[3] = (f * g - d * i) * id; out[4] = (a * i - c * g) * id; out[5] = (c * d - a * f) * id;
+  out[6] = (d * h - e * g) * id; out[7] = (b * g - a * h) * id; out[8] = (a * e - b * d) * id;
+  return true;
+}
+
+// Closest point on a triangle, used only while building the cached oral proxy.
+// Keeping this allocation-free matters because the proxy is built from thousands of
+// tooth triangles, but it is never evaluated in the per-frame speech loop.
+function closestTriangle(p, a, b, c, out) {
+  const abx = b[0] - a[0], aby = b[1] - a[1], abz = b[2] - a[2];
+  const acx = c[0] - a[0], acy = c[1] - a[1], acz = c[2] - a[2];
+  const apx = p[0] - a[0], apy = p[1] - a[1], apz = p[2] - a[2];
+  const d1 = abx * apx + aby * apy + abz * apz, d2 = acx * apx + acy * apy + acz * apz;
+  if (d1 <= 0 && d2 <= 0) { out[0] = a[0]; out[1] = a[1]; out[2] = a[2]; return out; }
+  const bpx = p[0] - b[0], bpy = p[1] - b[1], bpz = p[2] - b[2];
+  const d3 = abx * bpx + aby * bpy + abz * bpz, d4 = acx * bpx + acy * bpy + acz * bpz;
+  if (d3 >= 0 && d4 <= d3) { out[0] = b[0]; out[1] = b[1]; out[2] = b[2]; return out; }
+  const vc = d1 * d4 - d3 * d2;
+  if (vc <= 0 && d1 >= 0 && d3 <= 0) { const v = d1 / (d1 - d3); out[0] = a[0] + abx * v; out[1] = a[1] + aby * v; out[2] = a[2] + abz * v; return out; }
+  const cpx = p[0] - c[0], cpy = p[1] - c[1], cpz = p[2] - c[2];
+  const d5 = abx * cpx + aby * cpy + abz * cpz, d6 = acx * cpx + acy * cpy + acz * cpz;
+  if (d6 >= 0 && d5 <= d6) { out[0] = c[0]; out[1] = c[1]; out[2] = c[2]; return out; }
+  const vb = d5 * d2 - d1 * d6;
+  if (vb <= 0 && d2 >= 0 && d6 <= 0) { const w = d2 / (d2 - d6); out[0] = a[0] + acx * w; out[1] = a[1] + acy * w; out[2] = a[2] + acz * w; return out; }
+  const va = d3 * d6 - d5 * d4;
+  if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) { const w = (d4 - d3) / ((d4 - d3) + (d5 - d6)); out[0] = b[0] + (c[0] - b[0]) * w; out[1] = b[1] + (c[1] - b[1]) * w; out[2] = b[2] + (c[2] - b[2]) * w; return out; }
+  const den = 1 / (va + vb + vc), v = vb * den, w = vc * den;
+  out[0] = a[0] + abx * v + acx * w; out[1] = a[1] + aby * v + acy * w; out[2] = a[2] + abz * v + acz * w;
+  return out;
+}
+
+const ORAL_PROXY_CACHE = new WeakMap(); // keyed by the tongue part, never by a shared topology alone
+const TOOTH_TRIS_CACHE = new WeakMap(), TOOTH_SURFACE_META = new WeakMap(), TOOTH_COLLISION_CACHE = new WeakMap();
+/** The oral pack contains a large gum/internal shell plus separate tooth
+ * components. Only the latter are hard collision surfaces; the tongue root is allowed
+ * to sit inside the gum shell in the authored rest pose. */
+export function toothSurfaceTriangles(T) {
+  if (TOOTH_TRIS_CACHE.has(T)) return TOOTH_TRIS_CACHE.get(T);
+  const n = T.nV, parent = Int32Array.from({ length: n }, (_, i) => i);
+  const find = a => { while (parent[a] !== a) { parent[a] = parent[parent[a]]; a = parent[a]; } return a; };
+  const union = (a, b) => { a = find(a); b = find(b); if (a !== b) parent[b] = a; };
+  for (let f = 0; f < T.q.length; f += 4) { const a = T.q[f], b = T.q[f + 1], c = T.q[f + 2], d = T.q[f + 3]; union(a, b); union(b, c); if (d !== c) union(c, d); }
+  const counts = new Uint32Array(n); for (let i = 0; i < n; i++) counts[find(i)]++;
+  const tooth = new Uint8Array(n); for (let i = 0; i < n; i++) if (counts[find(i)] < n * .25) tooth[i] = 1;
+  const face = new Uint8Array(T.nF); for (let f = 0; f < T.nF; f++) { let ok = 1; for (let c = 0; c < 4; c++) if (!tooth[T.q[f * 4 + c]]) { ok = 0; break; } face[f] = ok; }
+  const components = new Map(), componentOf = new Uint32Array(n); for (let i = 0; i < n; i++) { const r = find(i); componentOf[i] = r; if (!components.has(r)) components.set(r, []); components.get(r).push(i); }
+  const out = [], triComponents = []; for (let t = 0; t < T.tris.length; t += 3) { const f = T.faceOf[t / 3]; if (!face[f]) continue; out.push(T.tris[t], T.tris[t + 1], T.tris[t + 2]); triComponents.push(componentOf[T.q[f * 4]]); }
+  const result = Uint32Array.from(out); TOOTH_TRIS_CACHE.set(T, result); TOOTH_SURFACE_META.set(T, { components, componentOf, face, triComponents }); return result;
+}
+
+/** Close the open gum end of each tooth for collision queries. The visible mesh is
+ * not changed: a cap vertex and triangles are added only to this compact, cached
+ * collision topology. Boundary edges are reversed so the cap has consistent winding. */
+export function toothCollisionSurface(T) {
+  if (TOOTH_COLLISION_CACHE.has(T)) return TOOTH_COLLISION_CACHE.get(T);
+  toothSurfaceTriangles(T);
+  const { componentOf, face } = TOOTH_SURFACE_META.get(T), tris = [], triComponents = [], edges = new Map();
+  const add = (a, b, c, root, record = true) => {
+    tris.push(a, b, c); triComponents.push(root);
+    if (!record) return;
+    for (const [u, v] of [[a, b], [b, c], [c, a]]) {
+      const key = u < v ? u + ',' + v : v + ',' + u;
+      let e = edges.get(key); if (!e) { e = { a: u, b: v, count: 0 }; edges.set(key, e); }
+      e.count++;
+    }
+  };
+  // Teeth use the non-subdivided topology path. Keep the compact vertex indices;
+  // unlike render vertices, these remain shared across UV seams.
+  for (let f = 0; f < T.nF; f++) {
+    if (!face[f]) continue;
+    const a = T.q[f * 4], b = T.q[f * 4 + 1], c = T.q[f * 4 + 2], d = T.q[f * 4 + 3], root = componentOf[a];
+    add(a, b, c, root); if (d !== c) add(a, c, d, root);
+  }
+  const outgoing = new Map(); for (const e of edges.values()) if (e.count === 1) outgoing.set(e.a, e);
+  const used = new Set(), caps = []; let unclosedLoops = 0;
+  for (const first of edges.values()) {
+    if (first.count !== 1 || used.has(first)) continue;
+    const loop = []; let e = first;
+    while (e && !used.has(e)) { used.add(e); loop.push(e); e = outgoing.get(e.b); }
+    if (e !== first || loop.length < 3) { unclosedLoops++; continue; }
+    const root = componentOf[first.a], vertex = T.nP + caps.length;
+    caps.push({ component: root, vertex, loop: loop.map(edge => edge.a) });
+    for (const edge of loop) add(edge.b, edge.a, vertex, root, false);
+  }
+  const result = { tris: Uint32Array.from(tris), triComponents: Uint32Array.from(triComponents), caps, vertexCount: T.nP + caps.length, unclosedLoops };
+  TOOTH_COLLISION_CACHE.set(T, result); return result;
+}
+
+/** Build one closest-tooth-surface proxy per tongue vertex in neutral decimetres.
+ * The topology is shared by all body shapes, so the expensive build is cached and
+ * reused by the player and nearby crowd members. */
+function buildOralProxies(model) {
+  const tongue = model?.parts?.get('tongue'), teeth = model?.parts?.get('teeth');
+  if (!tongue?.topo || !tongue.rest || !teeth?.topo || !teeth.rest) return null;
+  const key = tongue, cached = ORAL_PROXY_CACHE.get(key);
+  if (cached?.teeth === teeth) return cached.proxies;
+  const TT = teeth.topo, collision = toothCollisionSurface(TT), tris = collision.tris.slice(), tooth = new Float32Array(collision.vertexCount * 3);
+  // restBase is indexed by the asset's original vertex ids; evaluate() converts it
+  // to the compact topology order. Cap vertices are appended afterwards.
+  if (teeth.restBase) TT.evaluate(teeth.restBase, tooth); else TT.evaluate(teeth.rest, tooth, true);
+  for (const cap of collision.caps) {
+    const center = [0, 0, 0]; for (const id of cap.loop) for (let c = 0; c < 3; c++) center[c] += tooth[id * 3 + c] / cap.loop.length;
+    for (let c = 0; c < 3; c++) tooth[cap.vertex * 3 + c] = center[c];
+  }
+  for (let i = 0; i < tooth.length; i++) tooth[i] *= 10; // both proxies are in decimetres
+  // A closed component has a translation-independent signed volume. Reverse the
+  // whole component if the asset winding is inward, making every normal outward.
+  const volumes = new Map();
+  for (let t = 0; t < tris.length; t += 3) {
+    const root = collision.triComponents[t / 3], a = tris[t] * 3, b = tris[t + 1] * 3, c = tris[t + 2] * 3;
+    const ax = tooth[a], ay = tooth[a + 1], az = tooth[a + 2], bx = tooth[b], by = tooth[b + 1], bz = tooth[b + 2], cx = tooth[c], cy = tooth[c + 1], cz = tooth[c + 2];
+    const volume = (ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)) / 6;
+    volumes.set(root, (volumes.get(root) || 0) + volume);
+  }
+  for (let t = 0; t < tris.length; t += 3) if ((volumes.get(collision.triComponents[t / 3]) || 0) < 0) { const tmp = tris[t + 1]; tris[t + 1] = tris[t + 2]; tris[t + 2] = tmp; }
+  const proxies = new Array(tongue.topo.nP), p = [0, 0, 0], q = [0, 0, 0], bestQ = [0, 0, 0], aa = [0, 0, 0], bb = [0, 0, 0], cc = [0, 0, 0];
+  for (let i = 0; i < tongue.topo.nP; i++) {
+    const o = i * 3; p[0] = tongue.rest[o] * 10; p[1] = tongue.rest[o + 1] * 10; p[2] = tongue.rest[o + 2] * 10;
+    let best = Infinity, bestTri = -1;
+    for (let t = 0; t < tris.length; t += 3) {
+      const a = tris[t] * 3, b = tris[t + 1] * 3, c = tris[t + 2] * 3;
+      aa[0] = tooth[a]; aa[1] = tooth[a + 1]; aa[2] = tooth[a + 2]; bb[0] = tooth[b]; bb[1] = tooth[b + 1]; bb[2] = tooth[b + 2]; cc[0] = tooth[c]; cc[1] = tooth[c + 1]; cc[2] = tooth[c + 2];
+      closestTriangle(p, aa, bb, cc, q);
+      const dx = p[0] - q[0], dy = p[1] - q[1], dz = p[2] - q[2], d = dx * dx + dy * dy + dz * dz;
+      if (d < best) { best = d; bestTri = t; bestQ[0] = q[0]; bestQ[1] = q[1]; bestQ[2] = q[2]; }
+    }
+    if (bestTri < 0) { proxies[i] = null; continue; }
+    const a = tris[bestTri] * 3, b = tris[bestTri + 1] * 3, c = tris[bestTri + 2] * 3;
+    const abx = tooth[b] - tooth[a], aby = tooth[b + 1] - tooth[a + 1], abz = tooth[b + 2] - tooth[a + 2];
+    const acx = tooth[c] - tooth[a], acy = tooth[c + 1] - tooth[a + 1], acz = tooth[c + 2] - tooth[a + 2];
+    let nx = aby * acz - abz * acy, ny = abz * acx - abx * acz, nz = abx * acy - aby * acx;
+    const nl = Math.hypot(nx, ny, nz) || 1; nx /= nl; ny /= nl; nz /= nl;
+    const vx = p[0] - bestQ[0], vy = p[1] - bestQ[1], vz = p[2] - bestQ[2];
+    const rest = nx * vx + ny * vy + nz * vz; // signed: negative means authored contact/penetration
+    proxies[i] = { point: bestQ.slice(), normal: [nx, ny, nz], rest, restPoint: p.slice(), component: collision.triComponents[bestTri / 3] };
+  }
+  ORAL_PROXY_CACHE.set(key, { teeth, proxies }); return proxies;
+}
+
+/** Owns speech timing, coarticulation, secondary motion and the corrective facial layer. */
+export class FacialAnimation {
+  constructor(model = null, rig = null, options = {}) {
+    this.model = model; this.rig = rig; this.skin = options.skin || null;
+    this._oralProxies = buildOralProxies(model);
+    this.params = { ...FACIAL_DEFAULTS, ...(options.params || {}) };
+    this.seed = options.seed ?? model?.state?.seed ?? 1;
+    this.time = 0; this.duration = 0; this.timeline = []; this.playing = false; this.loop = false;
+    this.manual = false; this.autoDemo = false; this.audio = null;
+    this.state = blank(); this.target = targetBlank(); this.filtered = targetBlank();
+    this._rest = targetBlank(); this._rest.press = .018; this._rest.masseter = .08; this._rest.temporalis = .06;
+    this.jawSpring = { x: 0, v: 0 }; this._lastRound = 0; this._nextBlink = 2 + hash(this.seed, 4) * 3;
+    this._blinkStart = -10; this._tongueWork = null; this._tonguePoint = [0, 0, 0];
+    this.uniforms = model?.mats?.facialU || null;
+    this.collision = { vertices: 0, corrections: 0 };
+    this.setParameters(this.params);
+  }
+
+  setSeed(seed) { this.seed = seed ?? 1; this._nextBlink = this.time + 2 + hash(this.seed, 4) * 3; }
+  setParameters(patch = {}) {
+    for (const k of Object.keys(FACIAL_DEFAULTS)) if (patch[k] !== undefined && Number.isFinite(+patch[k])) this.params[k] = +patch[k];
+    this.params.jawExcursion = clamp(this.params.jawExcursion, .35, 1.5);
+    this.params.masticationTension = clamp(this.params.masticationTension, 0, 1.5);
+    this.params.lipArticulation = clamp(this.params.lipArticulation, 0, 1.5);
+    this.params.cheekElasticity = clamp(this.params.cheekElasticity, 0, 1.5);
+    this.params.tongueMobility = clamp(this.params.tongueMobility, 0, 1.5);
+    this.params.coarticulation = clamp(this.params.coarticulation, 0, 1);
+    this.params.asymmetry = clamp(this.params.asymmetry, 0, .15);
+    this.params.jawInertia = clamp(this.params.jawInertia, 0, 1);
+    this.params.collisionClearance = clamp(this.params.collisionClearance, .0002, .004);
+    return this.params;
+  }
+
+  setText(text, options = {}) {
+    const rate = options.rate ?? 1;
+    this.timeline = typeof text === 'string' ? textToVisemes(text, { ...options, rate }) : normalizeTimeline(text, { ...options, rate });
+    this.duration = this.timeline.length ? this.timeline[this.timeline.length - 1].end : 0;
+    this.time = 0; this.playing = this.duration > 0; this.loop = !!options.loop;
+    this.manual = options.manual ?? true; this.autoDemo = !!options.autoDemo;
+    if (options.audio) this.attachAudio(options.audio);
+    if (this.audio && this.audio.duration > 0 && this.duration > 0) {
+      // Audio is the clock when supplied; scale the preview timeline to its actual duration.
+      const scale = this.audio.duration / this.duration;
+      for (const s of this.timeline) { s.start *= scale; s.end *= scale; s.duration *= scale; }
+      this.duration = this.audio.duration;
+    }
+    return this;
+  }
+  speak(text, options = {}) { return this.setText(text, { ...options, manual: true }); }
+  setVisemes(visemes, options = {}) { return this.setText(visemes, { ...options, manual: true }); }
+  ensureDemo(text = DEFAULT_SPEECH_TEXT, options = {}) {
+    if (this.playing) return this;
+    return this.setText(text, { ...options, manual: false, autoDemo: true, loop: options.loop ?? true });
+  }
+  attachAudio(audio) { this.audio = audio || null; return this; }
+  stop() { this.playing = false; this.autoDemo = false; this.manual = false; return this; }
+  reset() { this.stop(); this.time = 0; this.jawSpring.x = this.jawSpring.v = 0; this.state = blank(); this.filtered = targetBlank(); this.target = targetBlank(); return this; }
+
+  _rawSample(time, out) {
+    copyInto(out, this._rest);
+    if (!this.timeline.length || time < 0 || time >= this.duration) { out.activity = 0; return out; }
+    let i = 0;
+    while (i < this.timeline.length - 1 && this.timeline[i + 1].start <= time) i++;
+    const current = this.timeline[i], d = getViseme(current.phoneme), local = clamp((time - current.start) / Math.max(.001, current.duration));
+    rawTarget(d, current.energy, current.stress, out);
+    // Velocity-continuous attack/release. Plosives get a short closure and a distinct release;
+    // rapid syllables automatically use shorter envelopes instead of long held morphs.
+    const rapid = clamp(1 - current.duration / .16), attack = lerp(.34, .16, rapid), release = lerp(.38, .20, rapid);
+    const envelope = ss(0, attack, local) * (1 - ss(1 - release, 1, local));
+    for (const k of TARGET_FIELDS) if (!['energy', 'stress', 'activity', 'voiced', 'plosive', 'fricative', 'nasal', 'vowel'].includes(k)) out[k] *= envelope;
+    if (d.plosive) {
+      out.closure = ss(0, .24, local) * (1 - ss(.58, .90, local));
+      out.release = ss(.52, .82, local) * (1 - ss(.90, 1, local));
+      out.cheekPuff = Math.max(out.cheekPuff, out.closure * .65 + out.release * .25);
+    }
+    // Anticipate a following rounded vowel into the preceding consonant. The lookahead
+    // is bounded so fast speech remains intelligible rather than becoming a morph reel.
+    const next = this.timeline[i + 1];
+    if (next) {
+      const nd = getViseme(next.phoneme), distance = Math.max(0, next.start - time), look = .055 + .10 * this.params.coarticulation;
+      const anticipate = clamp(1 - distance / look) * this.params.coarticulation;
+      if (anticipate > 0) for (const k of ['round', 'protrude', 'cheekCompression', 'tongueDorsum']) out[k] = lerp(out[k], nd[k] || 0, anticipate * .48);
+    }
+    // A small carry-over from the previous articulation makes transitions continuous at
+    // syllable boundaries, while the exponential filter below removes any remaining kink.
+    if (i > 0 && local < .38) {
+      const previous = getViseme(this.timeline[i - 1].phoneme), carry = (1 - ss(0, .38, local)) * .22 * this.params.coarticulation;
+      for (const k of ['round', 'protrude', 'spread', 'tongueTip', 'tongueBlade', 'tongueDorsum']) out[k] = lerp(out[k], previous[k] || 0, carry);
+    }
+    return out;
+  }
+
+  _targetAt(time, out) { return this._rawSample(time, out); }
+
+  _filter(target, dt) {
+    const smoothing = this.params.coarticulation, rate = lerp(34, 12, smoothing);
+    for (const k of Object.keys(this.filtered)) {
+      let r = rate;
+      // Lips lead; cheeks and the throat follow with short anatomical lags.
+      if (/round|protrude|press|upperRaise|lower|labiodental|corner/.test(k)) r *= 1.15;
+      if (/cheek|nasolabial/.test(k)) r *= .72;
+      if (/tongue/.test(k)) r *= .88;
+      if (/digastric|masseter|temporalis/.test(k)) r *= .62;
+      if (target.closure > .08 && /round|protrude|press|tongue|corner/.test(k)) r = Math.max(r, 46);
+      if (k === 'activity') r = 18;
+      this.filtered[k] = damp(this.filtered[k] || 0, target[k] || 0, r, dt);
+    }
+  }
+
+  _springJaw(dt) {
+    const p = this.params, steps = Math.max(1, Math.ceil(dt / .008)), h = dt / steps;
+    const lipVelocity = (this.filtered.round - this._lastRound) / Math.max(dt, .001); this._lastRound = this.filtered.round;
+    const lead = clamp(-lipVelocity * .006, -.055, .055);
+    const omega = lerp(18, 9, p.jawInertia), zeta = lerp(.94, .58, p.jawInertia);
+    for (let n = 0; n < steps; n++) {
+      const target = clamp(this.filtered.jaw * p.jawExcursion + lead, 0, 1.15);
+      const a = (target - this.jawSpring.x) * omega * omega - 2 * zeta * omega * this.jawSpring.v;
+      this.jawSpring.v += a * h; this.jawSpring.x += this.jawSpring.v * h;
+      if (this.jawSpring.x < 0) { this.jawSpring.x = 0; this.jawSpring.v = Math.max(0, this.jawSpring.v) * .18; }
+      if (this.jawSpring.x > 1.15) { this.jawSpring.x = 1.15; this.jawSpring.v = Math.min(0, this.jawSpring.v) * .18; }
+    }
+  }
+
+  _derive(dt) {
+    const s = this.state, f = this.filtered, p = this.params, t = this.time;
+    s.jaw = clamp(this.jawSpring.x, 0, 1.15); s.jawVelocity = this.jawSpring.v;
+    s.wide = ss(.35, 1.05, s.jaw);
+    s.protrusion = clamp(f.round * .22 + s.wide * .72 + f.tongueProtrude * .18, 0, 1);
+    s.lateral = clamp(f.tongueLateral * .25 + Math.sin(t * 2.3 + this.seed) * s.wide * p.asymmetry, -.3, .3);
+    const lip = p.lipArticulation, elasticity = p.cheekElasticity, mobility = p.tongueMobility, tension = p.masticationTension;
+    s.round = f.round * lip; s.protrude = f.protrude * lip; s.spread = f.spread * lip; s.press = f.press * lip;
+    s.upperRaise = f.upperRaise * lip; s.lowerDrop = f.lowerDrop * lip; s.lowerRoll = f.lowerRoll * lip; s.labiodental = f.labiodental * lip;
+    const asymL = 1 + (hash(this.seed, 1) - .5) * 2 * p.asymmetry, asymR = 1 + (hash(this.seed, 2) - .5) * 2 * p.asymmetry;
+    s.asymL = asymL; s.asymR = asymR;
+    s.cornerL = (f.corner + f.cornerUp * .25) * asymL * lip; s.cornerR = (f.corner + f.cornerUp * .25) * asymR * lip;
+    s.cornerUpL = f.cornerUp * asymL * lip; s.cornerUpR = f.cornerUp * asymR * lip;
+    s.cheekCompression = clamp((f.cheekCompression + f.round * .12) * elasticity, 0, 1.3);
+    s.cheekPuff = clamp((f.cheekPuff + f.closure * .18) * elasticity, 0, 1.3);
+    s.cheekStretch = clamp((f.cheekStretch + s.wide * .25) * elasticity, 0, 1.3);
+    s.nasolabial = clamp((f.cheekStretch * .65 + s.wide * .35) * elasticity, 0, 1.3);
+    s.masseter = clamp((f.press * .65 + f.masseter * .4 + (1 - s.jaw) * .10) * tension, 0, 1.4);
+    s.temporalis = clamp((f.press * .42 + f.temporalis * .35 + (1 - s.jaw) * .08) * tension, 0, 1.4);
+    s.pterygoid = clamp((s.wide * .65 + f.pterygoid * .35 + Math.abs(f.tongueLateral) * .2) * tension, 0, 1.4);
+    s.digastric = clamp((s.wide * .65 + f.digastric * .55 + Math.max(0, -f.tongueDorsum) * .20) * tension, 0, 1.4);
+    s.suprahyoid = s.digastric * .72; s.throat = s.digastric * .45;
+    s.tongueTip = f.tongueTip * mobility; s.tongueBlade = f.tongueBlade * mobility; s.tongueDorsum = f.tongueDorsum * mobility; s.tongueRoot = f.tongueRoot * mobility;
+    s.tongueProtrude = f.tongueProtrude * mobility; s.tongueRetract = f.tongueRetract * mobility; s.tongueGroove = f.tongueGroove * mobility; s.tongueBunch = f.tongueBunch * mobility; s.tongueLateral = f.tongueLateral * mobility;
+    s.energy = clamp(f.energy * f.activity); s.stress = clamp(f.stress * f.activity); s.activity = clamp(f.activity);
+    s.closure = f.closure; s.release = f.release;
+    // Prosody is intentionally small: a stressed syllable gets a brow accent and a
+    // micro-nod, not a large head animation that fights the locomotion pose.
+    const accent = Math.max(0, Math.sin(t * 7.1 + this.seed)) * s.stress;
+    s.browAccent = accent * .13 + s.energy * .018;
+    const nodTarget = Math.sin(t * 5.3 + this.seed * .7) * .0035 * s.energy + accent * .006;
+    s.headNod = damp(s.headNod, nodTarget, 12, dt);
+    if (t > this._nextBlink) { this._blinkStart = t; this._nextBlink = t + 2.8 + hash(this.seed, Math.floor(t * 10)) * 3.8; }
+    const b = (t - this._blinkStart) / .20;
+    s.blink = b >= 0 && b < 1 ? (b < .35 ? ss(0, .35, b) : 1 - ss(.35, 1, b)) : 0;
+  }
+
+  update(dt, active = this.playing) {
+    dt = clamp(Number.isFinite(dt) ? dt : 0, 0, .1);
+    if (this.audio) this.time = Number.isFinite(this.audio.currentTime) ? this.audio.currentTime : this.time;
+    else this.time += dt;
+    if (active && this.timeline.length && this.duration > 0) {
+      if (this.time >= this.duration) {
+        if (this.loop) this.time %= this.duration;
+        else { this.time = this.duration; this.playing = false; active = false; }
+      }
+    } else if (!active) this.time += 0; // keep an external audio clock deterministic
+    const target = active && this.playing ? this._targetAt(this.time, this.target) : copyInto(this.target, this._rest);
+    this._filter(target, dt); this._springJaw(dt); this._derive(dt);
+    return this.state;
+  }
+
+  /** Map the anatomical state onto the repository's existing facial pose units. */
+  poseUnits(base = {}) {
+    const s = this.state, u = { ...base }, add = (name, value) => { if (Math.abs(value) > .0001) u[name] = (u[name] || 0) + value; };
+    add('JawDrop', s.jaw * .82); add('JawDropStretched', s.wide * .16);
+    add('LipsKiss', s.round * .32 + s.press * .22);
+    add('UpperLipForward', s.protrude * .42); add('UpperLipBackward', s.spread * .22); add('UpperLipUp', s.upperRaise * .52);
+    add('lowerLipDown', s.lowerDrop * .48); add('lowerLipForward', s.lowerRoll * .28 + s.labiodental * .12);
+    add('lowerLipUp', s.labiodental * .45 + s.press * .18); add('lowerLipBackward', s.spread * .18);
+    add('MouthLeftPullUp', s.cornerUpL * .48); add('MouthRightPullUp', s.cornerUpR * .48);
+    add('MouthLeftPullSide', s.cornerL * .28); add('MouthRightPullSide', s.cornerR * .28);
+    add('MouthLeftPullDown', Math.max(0, -s.cornerUpL) * .25 + s.stress * .08);
+    add('MouthRightPullDown', Math.max(0, -s.cornerUpR) * .25 + s.stress * .08);
+    add('CheeksPump', s.cheekPuff * .55); add('CheeksSuck', s.cheekCompression * .45); add('NasolabialDeepener', s.nasolabial * .40);
+    add('ChinDown', s.digastric * .12); add('ChinForward', s.protrusion * .12);
+    add('TongueOut', s.tongueProtrude * .32); add('TongueUshape', s.tongueGroove * .42);
+    add('TongueUp', Math.max(0, s.tongueDorsum) * .28 + Math.max(0, s.tongueTip) * .12);
+    add('TongueDown', Math.max(0, -s.tongueDorsum) * .30 + Math.max(0, -s.tongueTip) * .20);
+    add('TonguePointUp', Math.max(0, s.tongueTip) * .55); add('TonguePointDown', Math.max(0, -s.tongueTip) * .45);
+    if (s.tongueLateral > .001) add('TongueLeft', s.tongueLateral * .35); else if (s.tongueLateral < -.001) add('TongueRight', -s.tongueLateral * .35);
+    add('LeftInnerBrowUp', s.browAccent * s.asymL); add('RightInnerBrowUp', s.browAccent * s.asymR);
+    add('LeftOuterBrowUp', s.browAccent * .45 * s.asymL); add('RightOuterBrowUp', s.browAccent * .45 * s.asymR);
+    add('LeftUpperLidClosed', s.blink * .12 * s.asymL); add('RightUpperLidClosed', s.blink * .12 * s.asymR);
+    return u;
+  }
+
+  _applyTransforms(rig) {
+    if (!rig) return; const s = this.state;
+    if (rig.addFaceRotation) {
+      rig.addFaceRotation('jaw', Q4().multiply(rotY(s.lateral * .035)).multiply(rotZ(s.protrusion * .025)));
+      rig.addFaceRotation('tongue00', rotX(s.tongueRoot * .025));
+      rig.addFaceRotation('tongue01', rotX(-s.tongueDorsum * .035));
+      rig.addFaceRotation('tongue02', rotX(-s.tongueBlade * .025));
+      rig.addFaceRotation('tongue03', rotX(-s.tongueTip * .045));
+      rig.addFaceRotation('tongue04', rotX(-s.tongueTip * .035));
+      rig.addFaceRotation('tongue06.L', rotY(s.tongueGroove * .035));
+      rig.addFaceRotation('tongue06.R', rotY(-s.tongueGroove * .035));
+    }
+    if (rig.setFaceTranslation) rig.setFaceTranslation('jaw', V3(s.lateral * .0012, -s.protrusion * .0006, s.protrusion * .0022));
+  }
+
+  /** Update the small tongue cage on the CPU; the face itself remains GPU-deformed.
+   * `part.rest` is the neutral anatomical cage in the asset origin, while `part.base`
+   * is the morphed cage in the render origin. Articulate in the former and apply the
+   * resulting delta to the latter; never mix those two coordinate systems. */
+  _updateTongue() {
+    const part = this.model?.parts?.get('tongue'); if (!part?.topo || !part.base || !part.rest) return;
+    const T = part.topo, n = T.nP, neutral = part.rest;
+    if (!this._tongueWork || this._tongueWork.length !== n * 3) this._tongueWork = new Float32Array(n * 3);
+    const work = this._tongueWork; T.evaluate(part.base, work);
+    if (!this._tongueNeutral || this._tongueNeutral.length !== work.length) this._tongueNeutral = new Float32Array(work.length);
+    this._tongueNeutral.set(work);
+    const options = this._tongueOptions ??= { ...this.params };
+    // `_derive` has already applied tongueMobility to the state. The standalone
+    // deform function still supports raw states, but this path must not scale twice.
+    Object.assign(options, this.params, { articulateOnly: true, proxy: null, tongueMobility: 1, stateScaled: true, jawMobility: this.params.tongueMobility });
+    let corrections = 0; const point = this._tonguePoint;
+    for (let i = 0; i < n; i++) {
+      const o = i * 3;
+      options.articulateOnly = true; options.proxy = null;
+      point[0] = neutral[o] * 10; point[1] = neutral[o + 1] * 10; point[2] = neutral[o + 2] * 10;
+      deformTonguePoint(point, this.state, options);
+      const ax = point[0], ay = point[1], az = point[2];
+      options.articulateOnly = false; options.proxy = this._oralProxies?.[i] || null;
+      constrainTonguePoint(point, this.state, options);
+      if (Math.abs(point[0] - ax) + Math.abs(point[1] - ay) + Math.abs(point[2] - az) > .0001) corrections++;
+      // Convert the neutral-space delta back to metres and add it to the current shape.
+      work[o] += (point[0] - neutral[o] * 10) / 10;
+      work[o + 1] += (point[1] - neutral[o + 1] * 10) / 10;
+      work[o + 2] += (point[2] - neutral[o + 2] * 10) / 10;
+    }
+    part.pos.set(work); T.normals(work, part.nor);
+    T.gather(part.pos, 3, part.geo.attributes.position.array); T.gather(part.nor, 3, part.geo.attributes.normal.array);
+    part.geo.attributes.position.needsUpdate = part.geo.attributes.normal.needsUpdate = true;
+    this.collision = { vertices: n, corrections, staticCorrections: corrections, skinnedCorrections: 0 };
+  }
+
+  /** Resolve tooth clearance after the controller has skinned the final pose.
+   * The closed tooth mesh and tongue are compared in world space. A small numerical
+   * Jacobian maps each correction back through the vertex's blended skin weights. */
+  resolveOralCollision() {
+    const part = this.model?.parts?.get('tongue'), teeth = this.model?.parts?.get('teeth'), skin = this.skin, rig = this.rig;
+    if (!part?.pos || !part?.base || !teeth?.pos || !skin || !rig) return;
+    const T = part.topo, n = T.nP, nt = teeth.topo.nP;
+    if (!this._tongueNeutral || this._tongueNeutral.length !== n * 3) { this._tongueNeutral = new Float32Array(n * 3); T.evaluate(part.base, this._tongueNeutral); }
+    let moved = false; for (let i = 0; i < n * 3; i++) if (Math.abs(part.pos[i] - this._tongueNeutral[i]) > 1e-7) { moved = true; break; }
+    if (!moved) { this.collision.skinnedCorrections = 0; this.collision.corrections = this.collision.staticCorrections ?? this.collision.corrections; return; }
+    const collision = toothCollisionSurface(teeth.topo); if (!collision.caps.length) { this.collision.skinnedCorrections = 0; return; }
+    const D = this._oralDynamic ??= {}, nv = collision.vertexCount;
+    if (!D.tooth || D.tooth.length !== nv * 3 || D.currentWorld?.length !== n * 3 || D.teethWorld?.length !== nt * 3 || D.tris?.length !== collision.tris.length) {
+      D.neutralBase = new Float32Array(n * 3); D.neutralWorld = new Float32Array(n * 3); D.currentWorld = new Float32Array(n * 3);
+      D.teethWorld = new Float32Array(nt * 3); D.tooth = new Float32Array(nv * 3); D.tris = new Uint32Array(collision.tris.length);
+      D.source = new Float32Array(n * 3); D.skinOut = new Float32Array(n * 3); D.inv = new Float32Array(n * 9); D.ready = new Uint8Array(n);
+      D.use = [0]; D.skinBase = [0, 0, 0]; D.skinAxis = [0, 0, 0]; D.localPoint = [0, 0, 0]; D.axisPoint = [0, 0, 0]; D.jacobian = new Float32Array(9);
+      D.volumes = new Map();
+      D.nearA = {}; D.nearB = {}; D.geometry = new BufferGeometry(); D.positionAttribute = new BufferAttribute(D.tooth, 3); D.indexAttribute = new BufferAttribute(D.tris, 1);
+      D.geometry.setAttribute('position', D.positionAttribute); D.geometry.setIndex(D.indexAttribute); D.bvhPoint = V3(); D.bvhTarget = { point: V3() }; D.bvh = null;
+    }
+    if (!D.vertexComponent || D.vertexComponent.length !== nv) {
+      D.vertexComponent = new Uint32Array(nv); const componentOf = TOOTH_SURFACE_META.get(teeth.topo).componentOf;
+      for (let i = 0; i < teeth.topo.nP; i++) D.vertexComponent[i] = componentOf[i]; for (const cap of collision.caps) D.vertexComponent[cap.vertex] = cap.component;
+    }
+    D.ready.fill(0); if (!D.bvh) D.tris.set(collision.tris);
+    const boneIds = this._tongueBoneIds ??= new Set((this.model.bones || []).map((b, i) => b.name.startsWith('tongue') ? i : -1).filter(i => i >= 0));
+    const savedQ = [], savedT = []; for (const [i, q] of [...rig.faceQ]) if (boneIds.has(i)) { savedQ.push([i, q]); rig.faceQ.delete(i); }
+    if (rig.faceT) for (const [i, v] of [...rig.faceT]) if (boneIds.has(i)) { savedT.push([i, v]); rig.faceT.delete(i); }
+    try {
+      if (savedQ.length || savedT.length) { rig.compute(); skin.update(); }
+      T.evaluate(part.base, D.neutralBase); skin.apply(D.neutralBase, part.skI, part.skW, n, D.neutralWorld);
+    } finally {
+      for (const [i, q] of savedQ) rig.faceQ.set(i, q); if (rig.faceT) for (const [i, v] of savedT) rig.faceT.set(i, v);
+      if (savedQ.length || savedT.length) { rig.compute(); skin.update(); }
+    }
+    // Re-read both meshes in the restored final pose; the arrays are intentionally
+    // reused so this remains allocation-free during speech.
+    skin.apply(teeth.pos, teeth.skI, teeth.skW, nt, D.teethWorld); D.tooth.set(D.teethWorld);
+    for (const cap of collision.caps) { const c = [0, 0, 0]; for (const id of cap.loop) for (let k = 0; k < 3; k++) c[k] += D.tooth[id * 3 + k] / cap.loop.length; for (let k = 0; k < 3; k++) D.tooth[cap.vertex * 3 + k] = c[k]; }
+    skin.apply(part.pos, part.skI, part.skW, n, D.currentWorld);
+    D.volumes.clear();
+    for (let t = 0; t < D.tris.length; t += 3) {
+      const root = D.vertexComponent[D.tris[t]], a = D.tris[t] * 3, b = D.tris[t + 1] * 3, c = D.tris[t + 2] * 3;
+      const ax = D.tooth[a], ay = D.tooth[a + 1], az = D.tooth[a + 2], bx = D.tooth[b], by = D.tooth[b + 1], bz = D.tooth[b + 2], cx = D.tooth[c], cy = D.tooth[c + 1], cz = D.tooth[c + 2];
+      const volume = (ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)) / 6; D.volumes.set(root, (D.volumes.get(root) || 0) + volume);
+    }
+    for (let t = 0; t < D.tris.length; t += 3) if ((D.volumes.get(D.vertexComponent[D.tris[t]]) || 0) < 0) { const tmp = D.tris[t + 1]; D.tris[t + 1] = D.tris[t + 2]; D.tris[t + 2] = tmp; }
+    D.positionAttribute.needsUpdate = D.indexAttribute.needsUpdate = true; D.geometry.computeBoundingBox(); if (D.bvh) D.bvh.refit(); else D.bvh = new MeshBVH(D.geometry);
+    const tris = D.tris, tooth = D.tooth;
+    const nearest = (x, y, z, out) => {
+      D.bvhPoint.set(x, y, z); const hit = D.bvh.closestPointToPoint(D.bvhPoint, D.bvhTarget); if (!hit) { out.signed = Infinity; return out; }
+      const t = hit.faceIndex * 3, a = tris[t] * 3, b = tris[t + 1] * 3, c = tris[t + 2] * 3;
+      const abx = tooth[b] - tooth[a], aby = tooth[b + 1] - tooth[a + 1], abz = tooth[b + 2] - tooth[a + 2], acx = tooth[c] - tooth[a], acy = tooth[c + 1] - tooth[a + 1], acz = tooth[c + 2] - tooth[a + 2];
+      let nx = aby * acz - abz * acy, ny = abz * acx - abx * acz, nz = abx * acy - aby * acx; const nl = Math.hypot(nx, ny, nz) || 1; nx /= nl; ny /= nl; nz /= nl;
+      out.nx = nx; out.ny = ny; out.nz = nz; out.signed = nx * (x - D.bvhTarget.point.x) + ny * (y - D.bvhTarget.point.y) + nz * (z - D.bvhTarget.point.z); out.distance = hit.distance; return out;
+    };
+    const evalAt = (i, point, out, offset = 0) => {
+      const o = i * 3; D.source[o] = point[0]; D.source[o + 1] = point[1]; D.source[o + 2] = point[2]; D.use[0] = i;
+      skin.pair(D.source, null, part.skI, part.skW, n, D.skinOut, null, D.use); out[offset] = D.skinOut[o]; out[offset + 1] = D.skinOut[o + 1]; out[offset + 2] = D.skinOut[o + 2];
+    };
+    const getInverse = i => {
+      if (D.ready[i] === 1) return D.inv.subarray(i * 9, i * 9 + 9); if (D.ready[i] === 2) return null;
+      const o = i * 3, local = D.localPoint; local[0] = part.pos[o]; local[1] = part.pos[o + 1]; local[2] = part.pos[o + 2]; evalAt(i, local, D.skinBase);
+      const J = D.jacobian, eps = 1e-5, axis = D.axisPoint; axis[0] = local[0]; axis[1] = local[1]; axis[2] = local[2];
+      for (let k = 0; k < 3; k++) { axis[k] += eps; evalAt(i, axis, D.skinAxis); axis[k] -= eps; J[k] = (D.skinAxis[0] - D.skinBase[0]) / eps; J[3 + k] = (D.skinAxis[1] - D.skinBase[1]) / eps; J[6 + k] = (D.skinAxis[2] - D.skinBase[2]) / eps; }
+      const inv = D.inv.subarray(i * 9, i * 9 + 9); D.ready[i] = inverse3(J, inv) ? 1 : 2; return D.ready[i] === 1 ? inv : null;
+    };
+    // A small outward margin covers float32 skinning and closest-point roundoff;
+    // negative rest distances remain unchanged so authored contacts are preserved.
+    const clearance = this.params.collisionClearance + .0001; let corrections = 0;
+    for (let i = 0; i < n; i++) {
+      const o = i * 3; let safe = null, changed = false;
+      for (let iteration = 0; iteration < 12; iteration++) {
+        nearest(D.currentWorld[o], D.currentWorld[o + 1], D.currentWorld[o + 2], D.nearA); if (!Number.isFinite(D.nearA.signed) || D.nearA.signed >= clearance) break;
+        if (safe === null) { nearest(D.neutralWorld[o], D.neutralWorld[o + 1], D.neutralWorld[o + 2], D.nearB); safe = Math.min(D.nearB.signed, clearance); }
+        if (D.nearA.signed >= safe) break;
+        const inv = getInverse(i); if (!inv) break;
+        const push = Math.min(safe - D.nearA.signed, .04), wx = D.nearA.nx * push, wy = D.nearA.ny * push, wz = D.nearA.nz * push;
+        let dx = inv[0] * wx + inv[1] * wy + inv[2] * wz, dy = inv[3] * wx + inv[4] * wy + inv[5] * wz, dz = inv[6] * wx + inv[7] * wy + inv[8] * wz;
+        if (!Number.isFinite(dx + dy + dz)) break; const length = Math.hypot(dx, dy, dz); if (length > .02) { const scale = .02 / length; dx *= scale; dy *= scale; dz *= scale; }
+        part.pos[o] += dx; part.pos[o + 1] += dy; part.pos[o + 2] += dz; D.localPoint[0] = part.pos[o]; D.localPoint[1] = part.pos[o + 1]; D.localPoint[2] = part.pos[o + 2]; evalAt(i, D.localPoint, D.currentWorld, o); changed = true;
+      }
+      if (changed) corrections++;
+    }
+    if (corrections) {
+      T.normals(part.pos, part.nor); if (part.geo) { T.gather(part.pos, 3, part.geo.attributes.position.array); T.gather(part.nor, 3, part.geo.attributes.normal.array); part.geo.attributes.position.needsUpdate = part.geo.attributes.normal.needsUpdate = true; }
+    }
+    const staticCorrections = this.collision.staticCorrections ?? Math.max(0, this.collision.corrections - (this.collision.skinnedCorrections || 0));
+    this.collision.skinnedCorrections = corrections; this.collision.corrections = staticCorrections + corrections; return corrections;
+  }
+
+  apply(rig = this.rig, baseUnits = {}) {
+    const units = this.poseUnits(baseUnits);
+    if (rig) { rig.setFace(units); this._applyTransforms(rig); }
+    updateFacialUniforms(this.uniforms, this.state, this.params); this._updateTongue();
+    return units;
+  }
+
+  snapshot() {
+    const s = this.state;
+    return {
+      time: this.time, playing: this.playing, phoneme: this.timeline.find(v => this.time >= v.start && this.time <= v.end)?.phoneme || '_',
+      jaw: s.jaw, tmj: { hinge: s.jaw, protrusion: s.protrusion, lateral: s.lateral },
+      muscles: { masseter: s.masseter, temporalis: s.temporalis, pterygoid: s.pterygoid, digastric: s.digastric, suprahyoid: s.suprahyoid },
+      lips: { round: s.round, protrude: s.protrude, press: s.press, upperRaise: s.upperRaise, lowerDrop: s.lowerDrop, labiodental: s.labiodental },
+      cheeks: { compression: s.cheekCompression, puff: s.cheekPuff, stretch: s.cheekStretch },
+      tongue: { tip: s.tongueTip, blade: s.tongueBlade, dorsum: s.tongueDorsum, root: s.tongueRoot, groove: s.tongueGroove, bunch: s.tongueBunch },
+      prosody: { energy: s.energy, stress: s.stress, headNod: s.headNod, browAccent: s.browAccent, blink: s.blink },
+      collision: { ...this.collision }, params: { ...this.params },
+    };
+  }
+}
+
+export { DEFAULT_SPEECH_TEXT };

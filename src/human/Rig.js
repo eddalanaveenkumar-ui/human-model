@@ -46,7 +46,7 @@ export class Rig {
   constructor(model) {
     this.m = model; const bi = model.boneIndex, n = model.bones.length; this.n = n; this.bi = bi;
     this.wq = Array.from({ length: n }, () => Q4()); this.wp = Array.from({ length: n }, () => V3());
-    this.q = MAJOR.map(() => Q4()); this.pelvisPos = V3(0, 1, 0); this.N = {}; this.face = {}; this.faceQ = new Map(); this.softOff = { belly: V3(), 'glute.L': V3(), 'glute.R': V3(), 'breast.L': V3(), 'breast.R': V3() };
+    this.q = MAJOR.map(() => Q4()); this.pelvisPos = V3(0, 1, 0); this.N = {}; this.face = {}; this.faceQ = new Map(); this.faceT = new Map(); this.softOff = { belly: V3(), 'glute.L': V3(), 'glute.R': V3(), 'breast.L': V3(), 'breast.R': V3() };
     this.corr = { 'glute.L': V3(), 'glute.R': V3() }; this.dir = {}; this.len = {}; this.rebind();
   }
   h(n) { return this.m.heads[this.bi[n]]; }
@@ -87,7 +87,8 @@ export class Rig {
     const { bi, q, wq, wp, m } = this, H = m.heads, P = m.parent; const map = this._map ??= this._makeMap();
     for (let i = 0; i < this.n; i++) { const p = P[i]; if (p < 0) { if (m.bones[i].name !== 'root') continue; wq[i].copy(q[0]); wp[i].copy(H[i]).sub(this.P0).applyQuaternion(q[0]).add(this.pelvisPos); continue; }
       const f = map[i]; if (f) f(wq[i], wq[p]); else wq[i].copy(wq[p]); const fq = this.faceQ.get(i); if (fq) wq[i].multiply(fq);
-      wp[i].copy(H[i]).sub(H[p]).applyQuaternion(wq[p]).add(wp[p]); }
+      wp[i].copy(H[i]).sub(H[p]).applyQuaternion(wq[p]).add(wp[p]);
+      const ft = this.faceT.get(i); if (ft) wp[i].add(_v.copy(ft).applyQuaternion(wq[p])); }
     for (const n in this.softOff) wp[bi[n]].add(this.softOff[n]); for (const n in this.corr) wp[bi[n]].add(_v.copy(this.corr[n]).applyQuaternion(q[0]));
   }
   _makeMap() {
@@ -109,7 +110,27 @@ export class Rig {
     m.group.updateMatrixWorld(true);
   }
   /** facial pose units: { unitName: weight } */
-  setFace(units) { this.faceQ.clear(); const P = this.m.core.meta.pose; for (const u in units) { const w = clamp(units[u], -.6, 1.3); if (Math.abs(w) < .004) continue; const o = P[u]; if (!o) continue; for (const b in o) { const i = this.bi[b], a = o[b]; let q = this.faceQ.get(i); if (!q) this.faceQ.set(i, q = Q4()); _q.set(a[0], a[1], a[2], a[3]); _q2.identity(); if (w < 0) { _q.invert(); } _q2.slerp(_q, Math.abs(w)); q.multiply(_q2); } } }
+  setFace(units) {
+    this.faceQ.clear(); this.faceT.clear(); const P = this.m.core.meta.pose;
+    for (const u in units) {
+      const w = clamp(units[u], -.6, 1.3); if (Math.abs(w) < .004) continue; const o = P[u]; if (!o) continue;
+      for (const b in o) {
+        const i = this.bi[b], a = o[b]; let q = this.faceQ.get(i); if (!q) this.faceQ.set(i, q = Q4());
+        _q.set(a[0], a[1], a[2], a[3]); _q2.identity(); if (w < 0) _q.invert();
+        _q2.slerp(_q, Math.abs(w)); q.multiply(_q2);
+      }
+    }
+  }
+  /** Add a local corrective rotation without discarding the pose-unit rotations. */
+  addFaceRotation(name, q) {
+    const i = this.bi[name]; if (i === undefined) return;
+    let f = this.faceQ.get(i); if (!f) this.faceQ.set(i, f = Q4()); f.multiply(q);
+  }
+  /** TMJ translation is expressed in the parent (head) rest frame and propagates to children. */
+  setFaceTranslation(name, v) {
+    const i = this.bi[name]; if (i === undefined) return;
+    let t = this.faceT.get(i); if (!t) this.faceT.set(i, t = V3()); t.copy(v);
+  }
 
   /** analytic two-bone IK. limb 'arm'|'leg'. target = wrist / ankle position in world space. pole = direction the joint should point to */
   ik(limb, s, target, pole, weight = 1) {
