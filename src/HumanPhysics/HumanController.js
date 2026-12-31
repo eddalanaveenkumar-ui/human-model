@@ -20,6 +20,7 @@ import { WaterPhysics } from './WaterPhysics.js';
 import { InteractionPhysics } from './InteractionPhysics.js';
 import { MotionController } from './MotionController.js';
 import { CombatSystem } from './CombatSystem.js';
+import { FacialAnimation, DEFAULT_SPEECH_TEXT } from '../human/FacialAnimation.js';
 
 const D = o => { const p = neutralPose(); for (const k in o) p[k] = /curl|thumb|^p[xyz]$/.test(k) ? o[k] : o[k] * DEG; return p; }, LR = o => { const r = {}; for (const k in o) { r[k + 'L'] = o[k]; r[k + 'R'] = o[k]; } return r; };
 const GETUP = {
@@ -28,13 +29,22 @@ const GETUP = {
 
 export class HumanController {
   constructor(model, col, scene) {
-    this.model = model; this.col = col; this.rig = new Rig(model); this.move = new MovementPhysics(col); this.feet = new FootIK(this.rig, col); this.hands = new HandIK(this.rig); this.balance = new BalanceController(this.rig); this.jump = new JumpSystem(); this.muscles = new MuscleController(); this.skinDef = new SkinDeformation(model); this.body = new BodyPhysics(this.rig); this.ragdoll = new RagdollSystem(col, this.rig); this.skin = new CpuSkin(model, this.rig); this.hair = new HairPhysics(model, this.rig); this.cloth = new ClothPhysics(model, this.rig, this.skin); this.acc = new AccessoryPhysics(model, this.rig, this.skin); this.water = new WaterPhysics(); this.interact = new InteractionPhysics(col, scene);
-    this.input = { x: 0, z: 0, run: false, jump: false }; this.wish = V3(); this.state = 'ground'; this.phase = 0; this.speed = 0; this.time = 0; this.pose = neutralPose(); this.P = neutralPose(); this.posePreset = null; this.stance = { L: 1, R: 1 }; this.wind = V3(); this.windBase = 0; this.windDir = .6; this.face = { smile: 0, serious: 0, raise: 0, blink: true, gaze: true }; this.blend = null; this.mass = 70; this.muscleTone = .35; this.camYaw = 0; this.look = null; this.acc2 = 0; this.shift = 0; this.root = null; this.flinch = 0; this.autoRecover = true;
+    this.model = model; this.col = col; this.rig = new Rig(model); this.speech = new FacialAnimation(model, this.rig, { seed: model.state?.seed ?? 1 }); this.faceControls = this.speech.params; this.move = new MovementPhysics(col); this.feet = new FootIK(this.rig, col); this.hands = new HandIK(this.rig); this.balance = new BalanceController(this.rig); this.jump = new JumpSystem(); this.muscles = new MuscleController(); this.skinDef = new SkinDeformation(model); this.body = new BodyPhysics(this.rig); this.ragdoll = new RagdollSystem(col, this.rig); this.skin = new CpuSkin(model, this.rig); this.speech.skin = this.skin; this.hair = new HairPhysics(model, this.rig); this.cloth = new ClothPhysics(model, this.rig, this.skin); this.acc = new AccessoryPhysics(model, this.rig, this.skin); this.water = new WaterPhysics(); this.interact = new InteractionPhysics(col, scene);
+    this.input = { x: 0, z: 0, run: false, jump: false }; this.wish = V3(); this.state = 'ground'; this.phase = 0; this.speed = 0; this.time = 0; this.pose = neutralPose(); this.P = neutralPose(); this.posePreset = null; this.stance = { L: 1, R: 1 }; this.wind = V3(); this.windBase = 0; this.windDir = .6; this.face = { smile: 0, serious: 0, raise: 0, blink: true, gaze: true, talk: false, speechRate: 1 }; this.blend = null; this.mass = 70; this.muscleTone = .35; this.camYaw = 0; this.look = null; this.acc2 = 0; this.shift = 0; this.root = null; this.flinch = 0; this.autoRecover = true;
   }
   /** switch from generated movement to the converted motion-capture clips */
   attachMotion(lib) { this.motion = new MotionController(this, lib); this.combat = new CombatSystem(this, this.interact.scene); }
+  /** Text/phoneme preview without changing the existing face interface. An AudioElement
+   * can be supplied as options.audio; its currentTime then drives the viseme clock. */
+  speak(text = DEFAULT_SPEECH_TEXT, options = {}) {
+    this.face.talk = text || true; this.face.speechRate = options.rate ?? this.face.speechRate ?? 1;
+    this.speech.setText(text || DEFAULT_SPEECH_TEXT, { ...options, rate: this.face.speechRate, manual: true, autoDemo: false });
+    return this.speech;
+  }
+  stopSpeaking() { this.face.talk = false; this.speech.stop(); }
+  setFaceParameters(patch) { this.speech.setParameters(patch); this.faceControls = this.speech.params; return this.faceControls; }
   /** call after every shape / outfit change */
-  rebuild(s) { this.s = s; this.headUp = undefined; this.rig.rebind(); this.motion?.rebind(); this._qn = null; this.mass = this.model.volume() * (1.005 + (s.muscle - s.weight) * .03); this.fem = 1 - s.gender; if (this.ragdoll.active) { this.ragdoll.stop(); this.setState('ground'); } this.ragdoll.build(this.mass); this.move.resize(this.model.heightM, this.mass); this.body.configure(s); this.body.reset(); this.feet.reset(); this._pose(1 / 60); this.rig.commit(); this.skin.update(); this.hair.setup(); this.cloth.setup(); this.acc.setup(s); this._reset = true; this._secondary(1 / 60); }
+  rebuild(s) { this.s = s; this.speech?.setSeed(s.seed); this.headUp = undefined; this.rig.rebind(); this.motion?.rebind(); this._qn = null; this.mass = this.model.volume() * (1.005 + (s.muscle - s.weight) * .03); this.fem = 1 - s.gender; if (this.ragdoll.active) { this.ragdoll.stop(); this.setState('ground'); } this.ragdoll.build(this.mass); this.move.resize(this.model.heightM, this.mass); this.body.configure(s); this.body.reset(); this.feet.reset(); this._pose(1 / 60); this.rig.commit(); this.skin.update(); this.hair.setup(); this.cloth.setup(); this.acc.setup(s); this._reset = true; this._secondary(1 / 60); }
   setState(s) { if (s === this.state) return; const from = this.state; this.state = s; if (s === 'ground' && from !== 'air') { this.feet.reset(); } if (from === 'climb' || from === 'swim' || from === 'enter' || from === 'drive') this._startBlend(.35); if (s === 'swim' || s === 'climb' || s === 'enter') { this.interact.release(); this._startBlend(.35); this.feet.reset(); } }
   _startBlend(t) { this.blend = { t: 0, T: t, q: this.rig.q.map(q => q.clone()), p: this.rig.pelvisPos.clone(), o: this.move.pos.clone() }; }
   rootAt(p, yaw) { this.root = { p, q: rotY(yaw) }; }
@@ -105,7 +115,7 @@ export class HumanController {
     else if (this.state === 'drive' || this.state === 'enter') { fit = planted = false; this.stance.L = this.stance.R = 0; const I = this.interact, c = I.vehicle || I.w.car, seat = I.seat(c), Q = c.mesh.quaternion; I.sitPose(p); const u = this.state === 'drive' ? 1 : this.seq.k === 'in' ? ss(0, 1.1, this.seq.t) : 1 - ss(.35, 1.4, this.seq.t); if (u < 1) { const st = neutralPose(), door = I.doorPoint(c), yq = rotY(this.seq.k === 'in' ? this.seq.yaw : Math.atan2(V3(1, 0, 0).applyQuaternion(Q).x, V3(1, 0, 0).applyQuaternion(Q).z)); for (const s of ['L', 'R']) { const lift = Math.sin(clamp(u * 1.25 - (s === 'R' ? .0 : .25)) * Math.PI); st['hipF' + s] += lift * 1.1; st['knF' + s] += lift * 1.3; } lerpPose(st, p, ss(.25, .95, u)); Object.assign(p, st); const a = door.clone().setY(door.y + rig.standY), arc = V3().lerpVectors(a, seat, ss(.1, 1, u)); arc.y += Math.sin(u * Math.PI) * .06; rootQ = Q4().slerpQuaternions(yq, Q, ss(.0, .85, u)); rootP = arc.sub(V3(0, rig.standY, 0).applyQuaternion(rootQ)); } else { rootQ = Q.clone(); rootP = seat.clone().sub(V3(0, rig.standY, 0).applyQuaternion(Q)); } if (u > .85) for (const s of ['L', 'R']) this.hands.reach(s, I.wheelGrip(s), { speed: 14, curl: .9 }); else if (this.state === 'enter') this.hands.release(); p.chY += -(c.steer || 0) * .1; p.hdY -= -(c.steer || 0) * .5; }
     else if (this.state === 'getup') { planted = false; const K = GETUP[this.gk]; let i = 0; while (i < K.length - 2 && this.gt > K[i + 1][0]) i++; const [t0, a] = K[i], [t1, b] = K[i + 1]; lerpPose(Object.assign(p, a), b, ss(t0, t1, this.gt)); rootP = V3(this.gp.x, (this.col.ground(this.gp, .5, 2)?.point.y ?? 0), this.gp.z); }
     this.skinDef.update(dt, this.muscles, this.s || { muscle: .5, weight: .5 }); this.skinDef.apply(p); this._gaze(p, dt);
-    rig.setFromPose(p, rootP, rootQ); this._faceUnits(dt); rig.compute();
+    this._faceUnits(dt, p); rig.setFromPose(p, rootP, rootQ); rig.compute();
     if (fit) { const gy = rootP.y, low = this._lowest(); const err = low - gy; rig.pelvisPos.y -= err - (p.flight || 0) * this.model.heightM * .55 * 1; if (this.state === 'getup') { rig.compute(); if (this.gt > K_LOCK[this.gk]) { const f = this._feetMid(); this.glock ??= f.clone(); rig.pelvisPos.x += this.glock.x - f.x; rig.pelvisPos.z += this.glock.z - f.z; } } rig.compute(); }
     if (this.blend) { const b = this.blend; b.t += dt; const w = 1 - ss(0, b.T, b.t); if (w <= 0) this.blend = null; else { rig.q.forEach((q, i) => q.slerp(b.q[i], w)); rig.pelvisPos.lerp(_bp.copy(b.p).add(m.pos).sub(b.o), w); rig.compute(); } }
     if (planted && !this.blend) this.feet.solve(this.stance, m.pos.y, dt, { mu: m.surface === 'ice' ? .07 : 1 }); else if (this.state !== 'ground') this.feet.reset(); if (planted) rig.compute();
@@ -117,7 +127,7 @@ export class HumanController {
   _poseMotion(dt) {
     const { rig, move: m, motion: M } = this, p = this.pose, v = Math.hypot(m.vel.x, m.vel.z), ground = this.state === 'ground' || this.state === 'enter'; Object.assign(p, this._n ??= neutralPose()); this.speed = damp(this.speed, v, 12, dt); const o = M.frame(dt), f = o.f; if (!this._qn) { rig.setFromPose(this._n, O3, _iq.identity()); this._qn = rig.q.map(q => q.clone().invert()); }
     if (o.add > 0) { if (this.state === 'ground') { this.body.inertia(p, m); if (M.act?.def.root) { p.pP = p.pR = 0; } const sl = m.normal, up = -(sl.x * Math.sin(m.yaw) + sl.z * Math.cos(m.yaw)), g = M.g || 0; p.pP += clamp(up * .45, -.14, .26) * g; this._style(p, g); } this.balance.apply(p, m.yaw); if (this.throwT > 0) { const k = this.throwT > .25 ? 1 : -1.2; p.chY -= .4 * k; p.spY -= .15 * k; } const d = this.depth / this.model.heightM; if (d > .3 && this.state === 'ground') for (const s of ['L', 'R']) { p['shA' + s] += ss(.3, .6, d) * 45 * DEG; p['elF' + s] += ss(.3, .6, d) * 20 * DEG; } }
-    this.skinDef.update(dt, this.muscles, this.s || { muscle: .5, weight: .5 }); this.skinDef.apply(p); this.busy = !!(M.act || M.path || M.armed && this.combat.aiming || M.preview && !/Idle|Driving/.test(M.preview.c.name)); this._gaze(p, dt); this._faceUnits(dt);
+    this.skinDef.update(dt, this.muscles, this.s || { muscle: .5, weight: .5 }); this.skinDef.apply(p); this.busy = !!(M.act || M.path || M.armed && this.combat.aiming || M.preview && !/Idle|Driving/.test(M.preview.c.name)); this._gaze(p, dt); this._faceUnits(dt, p);
     rig.setFromPose(p, O3, _iq.identity()); const A = this._qa ??= rig.q.map(() => Q4()); rig.q.forEach((q, i) => A[i].copy(q).multiply(this._qn[i])); const inv = _iq.copy(o.q).invert(); M.ret.apply(f, o.p, o.q); rig.q.forEach((q, i) => q.premultiply(_dq.copy(o.q).multiply(A[i]).multiply(inv))); rig.pelvisPos.add(V3(p.px, p.py, p.pz).applyQuaternion(o.q)); if (this.balance.arms > .1) for (let i = 0; i < 10; i++) f.curl[i] *= 1 - this.balance.arms * .35; rig.compute();
     const S = f.foot; this.stance.L = o.plant ? S[0] : 0; this.stance.R = o.plant ? S[1] : 0; if (o.floor !== 'none') { const body = M.preview || M.act || this.state === 'act', low = this._lowest(body), gy = o.floor === 'raise' && this.state === 'act' ? (this.col.ground(rig.pelvisPos, .5, 2)?.point.y ?? 0) : o.p.y, e = low - gy; let y = e < 0 ? -e : 0; if (o.floor === 'snap' && e > 0 && (S[0] || S[1])) y = -Math.min(e, .06); this.lift = damp(this.lift || 0, y, e < 0 ? 40 : 14, dt); rig.pelvisPos.y += e < 0 ? Math.max(y, this.lift) : this.lift; rig.compute(); }
     if (this.blend) { const b = this.blend; b.t += dt; const w = 1 - ss(0, b.T, b.t); if (w <= 0) this.blend = null; else { rig.q.forEach((q, i) => q.slerp(b.q[i], w)); rig.pelvisPos.lerp(_bp.copy(b.p).add(m.pos).sub(b.o), w); rig.compute(); } }
@@ -140,7 +150,46 @@ export class HumanController {
 
   // ------------------------------------------------------------ gaze & face
   _gaze(p, dt) { this.eye ??= { y: 0, p: 0, sy: 0, sp: 0, t: 0 }; const e = this.eye; let ty = 0, tp = 0; const w = V3(0, 0, 1).applyQuaternion(this.rig.wq[this.rig.bi.head]), by = angDiff(Math.atan2(w.x, w.z), this.move.yaw), bp = Math.asin(clamp(w.y, -1, 1)); let on = false; if (this.face.gaze && !this.busy && this.look && this.state !== 'getup' && !(this.state === 'swim' && this.swimK > .2)) { const h = this.rig.wp[this.rig.bi.head], d = V3().subVectors(this.look, h); d.y -= .09; const yaw = angDiff(Math.atan2(d.x, d.z), this.move.yaw), pit = Math.atan2(d.y, Math.hypot(d.x, d.z)); if (Math.abs(yaw) < 1.45 && this.speed < 3) { ty = yaw; tp = pit; on = true; } } /* where the head really points decides how far the eyes still have to turn */ const ry = on ? ty - by + (e.hy || 0) : 0, rp = on ? tp - bp + (e.hp || 0) : 0; e.hy = damp(e.hy || 0, clamp(ry * .7, -.7, .7), 4, dt); e.hp = damp(e.hp || 0, clamp(rp * .75, -.35, .35), 4, dt); p.nkY += e.hy * .4; p.hdY += e.hy * .6; p.hdP -= e.hp; if (this.time > e.t) { e.t = this.time + .5 + Math.random() * 2; e.sy = (Math.random() - .5) * .07; e.sp = (Math.random() - .5) * .04; } e.y = damp(e.y, clamp((on ? ty - by : 0) + e.sy, -.5, .5), 30, dt); e.p = damp(e.p, clamp((on ? tp - bp : 0) + e.sp, -.3, .3), 30, dt); }
-  _faceUnits(dt) { const f = this.face, t = this.time, u = {}; if (f.blink && t > (this.nb || 1)) { this.nb = t + 2.5 + Math.random() * 3.5; this.bs = t; } const b = (t - (this.bs ?? -9)) / .26, bl = b < 1 ? (b < .3 ? ss(0, .3, b) : 1 - ss(.3, 1, b)) : 0, idle = k => Math.sin(t * k) * Math.sin(t * k * .37 + k * 5); const pain = clamp(this.flinch + (this.state === 'ragdoll' ? .5 : 0)), eff = this.muscles.effort * .35; const lid = Math.max(bl, pain * .6, this.eye ? clamp(-this.eye.p * 1.2, -.2, .4) : 0) - (1 - bl) * .10; u.LeftUpperLidClosed = u.RightUpperLidClosed = lid + f.smile * .10; u.LeftLowerLidUp = u.RightLowerLidUp = pain * .6 + f.smile * .35; const sm = f.smile * (1 - pain); u.MouthLeftPullUp = u.MouthRightPullUp = sm * .75; u.MouthLeftPullSide = u.MouthRightPullSide = sm * .35 + pain * .4; u.LeftCheekUp = u.RightCheekUp = sm * .6 + pain * .3; u.LeftBrowDown = u.RightBrowDown = f.serious * .7 + pain * .8 + eff * .4; u.LeftInnerBrowUp = u.RightInnerBrowUp = f.raise * .7; u.LeftOuterBrowUp = u.RightOuterBrowUp = f.raise * .7; u.MouthLeftPullDown = u.MouthRightPullDown = f.serious * .35; u.JawDrop = pain * .35 + eff * .35 + (f.talk ? (.5 + .5 * Math.sin(t * 13) * Math.sin(t * 5.3)) * .35 : 0); u.UpperLipUp = pain * .3 + sm * .15; { const q = 1 - pain, br = Math.sin(this.skinDef.breath * 6.2832); u.JawDrop += (.004 + .004 * br) * q; if (!f.serious) { u.MouthLeftPullUp += .14 * q; u.MouthRightPullUp += .14 * q; u.LeftInnerBrowUp += .16 * q; u.RightInnerBrowUp += .16 * q; } u.LeftInnerBrowUp += idle(.61) * .07 * q; u.RightInnerBrowUp += idle(.67) * .07 * q; u.LeftBrowDown += Math.max(0, idle(.29)) * .10 * q; u.RightBrowDown += Math.max(0, idle(.31)) * .10 * q; u.MouthLeftPullSide += idle(.43) * .06 * q; u.MouthRightPullSide += idle(.38) * .06 * q; u.LeftLowerLidUp += Math.max(0, idle(.53)) * .12 * q; u.RightLowerLidUp += Math.max(0, idle(.5)) * .12 * q; } this.rig.setFace(u); const e = this.eye; if (e) for (const s of ['.L', '.R']) { const i = this.rig.bi['eye' + s]; this.rig.faceQ.set(i, Q4().setFromEuler(new THREE.Euler(-e.p, e.y, 0, 'YXZ'))); } }
+  _faceUnits(dt, p = null) {
+    const f = this.face, t = this.time, u = {}, speech = this.speech;
+    if (speech) {
+      // The checkbox starts a looping preview; explicit speak() calls own their timeline.
+      if (f.talk && !speech.playing && !speech.manual) speech.ensureDemo(typeof f.talk === 'string' ? f.talk : DEFAULT_SPEECH_TEXT, { rate: f.speechRate || 1 });
+      if (!f.talk && speech.autoDemo) speech.stop();
+      if (!f.talk && speech.manual && !speech.playing) speech.stop();
+      const active = !!f.talk || speech.playing;
+      speech.update(dt, active);
+      if (speech.manual && !speech.playing && f.talk) { f.talk = false; speech.manual = false; }
+    }
+    if (f.blink && t > (this.nb || 1)) { this.nb = t + 2.5 + Math.random() * 3.5; this.bs = t; }
+    const b = (t - (this.bs ?? -9)) / .26, bl = b < 1 ? (b < .3 ? ss(0, .3, b) : 1 - ss(.3, 1, b)) : 0;
+    const idle = k => Math.sin(t * k) * Math.sin(t * k * .37 + k * 5);
+    const pain = clamp(this.flinch + (this.state === 'ragdoll' ? .5 : 0)), eff = this.muscles.effort * .35;
+    const lid = Math.max(bl, pain * .6, this.eye ? clamp(-this.eye.p * 1.2, -.2, .4) : 0) - (1 - bl) * .10;
+    u.LeftUpperLidClosed = u.RightUpperLidClosed = lid + f.smile * .10;
+    u.LeftLowerLidUp = u.RightLowerLidUp = pain * .6 + f.smile * .35;
+    const sm = f.smile * (1 - pain);
+    u.MouthLeftPullUp = u.MouthRightPullUp = sm * .75;
+    u.MouthLeftPullSide = u.MouthRightPullSide = sm * .35 + pain * .4;
+    u.LeftCheekUp = u.RightCheekUp = sm * .6 + pain * .3;
+    u.LeftBrowDown = u.RightBrowDown = f.serious * .7 + pain * .8 + eff * .4;
+    u.LeftInnerBrowUp = u.RightInnerBrowUp = f.raise * .7;
+    u.LeftOuterBrowUp = u.RightOuterBrowUp = f.raise * .7;
+    u.MouthLeftPullDown = u.MouthRightPullDown = f.serious * .35;
+    // JawDrop here is only pain/effort/breathing. Speech owns its independent spring.
+    u.JawDrop = pain * .35 + eff * .35;
+    u.UpperLipUp = pain * .3 + sm * .15;
+    { const q = 1 - pain, br = Math.sin(this.skinDef.breath * 6.2832); u.JawDrop += (.004 + .004 * br) * q;
+      if (!f.serious) { u.MouthLeftPullUp += .14 * q; u.MouthRightPullUp += .14 * q; u.LeftInnerBrowUp += .16 * q; u.RightInnerBrowUp += .16 * q; }
+      u.LeftInnerBrowUp += idle(.61) * .07 * q; u.RightInnerBrowUp += idle(.67) * .07 * q;
+      u.LeftBrowDown += Math.max(0, idle(.29)) * .10 * q; u.RightBrowDown += Math.max(0, idle(.31)) * .10 * q;
+      u.MouthLeftPullSide += idle(.43) * .06 * q; u.MouthRightPullSide += idle(.38) * .06 * q;
+      u.LeftLowerLidUp += Math.max(0, idle(.53)) * .12 * q; u.RightLowerLidUp += Math.max(0, idle(.5)) * .12 * q;
+    }
+    if (speech) speech.apply(this.rig, u); else this.rig.setFace(u);
+    if (p && speech) { p.hdP += speech.state.headNod; p.nkP += speech.state.headNod * .35; }
+    const e = this.eye; if (e) for (const s of ['.L', '.R']) { const i = this.rig.bi['eye' + s]; this.rig.faceQ.set(i, Q4().setFromEuler(new THREE.Euler(-e.p, e.y, 0, 'YXZ'))); }
+  }
 
   // ------------------------------------------------------------ frame
   update(dt, freeze = false) {
@@ -150,7 +199,7 @@ export class HumanController {
   /** everything that trails the skeleton: soft tissue, skin, hair, cloth, accessories */
   _secondary(fdt) {
     const H = fdt, t = this.time, gust = .75 + .25 * Math.sin(t * .9) + .18 * Math.sin(t * 2.3 + 1); this.wind.set(Math.sin(this.windDir), .04 * Math.sin(t * 3), Math.cos(this.windDir)).multiplyScalar(this.windBase * 26 * gust); const air = _w.copy(this.wind).addScaledVector(this.move.vel, -1.1);
-    if (this._reset) { this.body.reset(); } this.body.update(fdt || H); this.rig.compute(); this.rig.commit(); this.skin.update(); if (this._reset) { this.hair.reset(); this.cloth.reset(); this.acc.reset(); this._reset = false; } const wd = this.depth / this.model.heightM; this.water.update(fdt, this.state === 'swim' ? this.model.heightM * .8 : this.depth, this.model.heightM); if (this.hair.enabled) this.hair.update(fdt || H, air, this.state === 'swim' ? .3 : 0); this.cloth.update(fdt || H, air, { water: wd > .5 ? wd : 0 }); this.acc.update(fdt || H, air, wd > .75 ? 1 : 0);
+    if (this._reset) { this.body.reset(); } this.body.update(fdt || H); this.rig.compute(); this.rig.commit(); this.skin.update(); this.speech?.resolveOralCollision(); if (this._reset) { this.hair.reset(); this.cloth.reset(); this.acc.reset(); this._reset = false; } const wd = this.depth / this.model.heightM; this.water.update(fdt, this.state === 'swim' ? this.model.heightM * .8 : this.depth, this.model.heightM); if (this.hair.enabled) this.hair.update(fdt || H, air, this.state === 'swim' ? .3 : 0); this.cloth.update(fdt || H, air, { water: wd > .5 ? wd : 0 }); this.acc.update(fdt || H, air, wd > .75 ? 1 : 0);
     this.model.mats.skinU.uP3.value.z = this.water.wet; this.model.mats.hairU.uWet.value = this.water.wet; for (const p of this.model.parts.values()) { const U = p.mesh.material.userData.U; if (U) U.uWet.value = this.water.wet; }
   }
 }

@@ -1,0 +1,103 @@
+import assert from 'node:assert/strict';
+import { textToVisemes, normalizePhoneme, VISEME_LIBRARY } from '../src/human/Visemes.js';
+import { FacialAnimation, deformTonguePoint, constrainTonguePoint, toothCollisionSurface } from '../src/human/FacialAnimation.js';
+import { Topology } from '../src/human/topology.js';
+import { createFacialUniforms, updateFacialUniforms } from '../src/human/FacialShader.js';
+import { Q4, V3 } from '../src/core/math.js';
+import { Rig } from '../src/human/Rig.js';
+
+// Text and explicit phoneme input share the same timeline representation.
+const words = textToVisemes('Good morning.');
+assert(words.length > 5);
+assert(words.every(v => v.duration > 0 && v.end > v.start));
+const explicit = textToVisemes('/a/ /i/ /p/');
+assert.deepEqual(explicit.map(v => v.phoneme), ['a', 'i', 'p']);
+assert.equal(normalizePhoneme('HH'), 'h');
+assert.equal(normalizePhoneme('θ'), 'th');
+for (const p of ['a', 'ae', 'i', 'e', 'o', 'u', 'w', 'sh', 'p', 'b', 'm', 'f', 'v', 't', 'd', 'n', 'l', 'th', 's', 'z', 'r', 'k', 'g', 'ng']) assert(VISEME_LIBRARY[p], `missing viseme ${p}`);
+
+// A following rounded vowel anticipates into a preceding plosive.
+const co = new FacialAnimation(null, null, { seed: 7 });
+co.setText([{ phoneme: 'p', start: 0, duration: .10 }, { phoneme: 'u', start: .10, duration: .20 }]);
+const anticipated = co._targetAt(.07, co.target);
+assert(anticipated.round > .2, 'rounded vowel should coarticulate into /p/');
+
+// The jaw is spring-damped, bounded, and settles after speech stops.
+const speech = new FacialAnimation(null, null, { seed: 4 });
+speech.setText('/a/ /ae/ /i/ /u/');
+let peak = 0;
+for (let i = 0; i < 100; i++) { speech.update(1 / 60, true); peak = Math.max(peak, speech.state.jaw); }
+assert(peak > .25 && peak <= 1.15, `jaw excursion outside anatomical bounds: ${peak}`);
+speech.stop();
+for (let i = 0; i < 180; i++) speech.update(1 / 60, false);
+assert(speech.state.jaw < .03, 'jaw should settle back to rest');
+
+// Seeded asymmetry stays within the requested 5–15% range when enabled.
+const a = new FacialAnimation(null, null, { seed: 11, params: { asymmetry: .10 } });
+const b = new FacialAnimation(null, null, { seed: 12, params: { asymmetry: .10 } });
+a.update(1 / 60, false); b.update(1 / 60, false);
+assert(Math.abs(a.state.asymL - a.state.asymR) > .001);
+for (const e of [a, b]) for (const k of ['asymL', 'asymR']) assert(Math.abs(e.state[k] - 1) <= .1001);
+
+// Extreme tongue targets remain finite and inside the oral clearance envelope.
+const tongueState = { ...speech.state, jaw: 1, press: 1, labiodental: 1, tongueTip: 1, tongueDorsum: 1, tongueProtrude: 1, tongueGroove: 1 };
+for (const z of [.65, .8, 1.0, 1.2, 1.4]) for (const y of [6.2, 6.5, 6.7, 7.2]) {
+  const p = [0, y, z]; deformTonguePoint(p, tongueState, { tongueMobility: 1.5, collisionClearance: .0012 });
+  assert(p.every(Number.isFinite));
+  assert(p[1] <= 6.73, 'tongue crossed the palate envelope');
+  assert(p[1] >= 6.28, 'tongue crossed the floor-of-mouth envelope');
+}
+const sealed = constrainTonguePoint([0, 6.55, 2], { jaw: 0, round: 0, press: 1, labiodental: 0 }, { collisionClearance: .0012 });
+assert(sealed[2] <= 1.4001, 'sealed lips did not constrain tongue protrusion');
+
+// Uniform packing and additive rig transforms are usable by the render path.
+const uniforms = createFacialUniforms(); updateFacialUniforms(uniforms, speech.state, speech.params);
+assert.equal(uniforms.uFaceJaw.value.x, speech.state.jaw);
+assert.equal(uniforms.uFaceMisc.value.w, speech.params.collisionClearance * 10);
+const rig = Object.create(Rig.prototype); rig.bi = { jaw: 2 }; rig.faceQ = new Map(); rig.faceT = new Map();
+rig.addFaceRotation('jaw', Q4()); rig.setFaceTranslation('jaw', V3(.001, -.002, .003));
+assert(rig.faceQ.has(2) && rig.faceT.has(2));
+assert.deepEqual(rig.faceT.get(2).toArray(), [.001, -.002, .003]);
+
+// Rest is a hard invariant: an authored tongue vertex must not be pushed by its
+// collision proxy, even when it is close to a tooth.
+const neutralPoint = [0, 6.65, 1.10], neutralCopy = neutralPoint.slice();
+const neutralProxy = { point: [0, 6.64, 1.10], normal: [0, 1, 0], rest: .01, restPoint: neutralPoint };
+constrainTonguePoint(neutralPoint, { jaw: 0, press: 0, labiodental: 0 }, { proxy: neutralProxy, collisionClearance: .0012 });
+assert.deepEqual(neutralPoint, neutralCopy, 'neutral tongue point moved during collision solving');
+
+// Zero mobility disables both articulated tongue state and jaw-driven flattening.
+const disabledPoint = [0, 6.60, 1.10], disabledCopy = disabledPoint.slice();
+deformTonguePoint(disabledPoint, { jaw: 1, tongueDorsum: 1, tongueTip: 1 }, { tongueMobility: 0, articulateOnly: true });
+assert.deepEqual(disabledPoint, disabledCopy, 'zero mobility did not disable raw tongue articulation');
+const scaledStatePoint = [0, 6.60, 1.10], scaledStateCopy = scaledStatePoint.slice();
+deformTonguePoint(scaledStatePoint, { jaw: 1, tongueDorsum: 0, tongueTip: 0 }, { tongueMobility: 1, jawMobility: 0, stateScaled: true, articulateOnly: true });
+assert.deepEqual(scaledStatePoint, scaledStateCopy, 'zero mobility did not disable jaw-driven tongue flattening');
+
+// Partial anatomical states and the zero-asymmetry setting remain finite.
+const partial = [0, 6.60, 1.10]; deformTonguePoint(partial, { tongueTip: 1 }, { tongueMobility: 1 });
+assert(partial.every(Number.isFinite), 'partial tongue state produced NaN');
+const noAsymmetry = new FacialAnimation(null, null, { params: { asymmetry: 0 } });
+noAsymmetry.update(1 / 60, false);
+assert(Number.isFinite(noAsymmetry.state.lateral), 'zero asymmetry produced NaN');
+
+// An open tooth is capped for collision only. The test uses a small open cube
+// beside a larger gum component, matching the asset's connected-component layout.
+{
+  const quads = [], quadsUV = [], uv = [];
+  const quad = (a, b, c, d) => { quads.push(a, b, c, d); for (const [u, v] of [[0, 0], [1, 0], [1, 1], [0, 1]]) { quadsUV.push(uv.length / 2); uv.push(u, v); } };
+  for (let y = 0; y < 7; y++) for (let x = 0; x < 3; x++) { const a = y * 4 + x; quad(a, a + 1, a + 5, a + 4); }
+  const tooth = [32, 33, 34, 35, 36, 37, 38, 39];
+  // Five cube faces; the bottom is deliberately open.
+  quad(...[tooth[4], tooth[5], tooth[6], tooth[7]]); quad(...[tooth[0], tooth[1], tooth[5], tooth[4]]);
+  quad(...[tooth[1], tooth[2], tooth[6], tooth[5]]); quad(...[tooth[2], tooth[3], tooth[7], tooth[6]]); quad(...[tooth[3], tooth[0], tooth[4], tooth[7]]);
+  const T = new Topology(quads, quadsUV, uv, false), closed = toothCollisionSurface(T);
+  assert.equal(closed.caps.length, 1); assert.equal(closed.unclosedLoops, 0); assert.equal(closed.vertexCount, T.nP + 1);
+  const edges = new Map();
+  for (let t = 0; t < closed.tris.length; t += 3) for (const [a, b] of [[closed.tris[t], closed.tris[t + 1]], [closed.tris[t + 1], closed.tris[t + 2]], [closed.tris[t + 2], closed.tris[t]]]) {
+    const key = a < b ? a + ',' + b : b + ',' + a, e = edges.get(key) || { count: 0, direction: 0 }; e.count++; e.direction += a < b ? 1 : -1; edges.set(key, e);
+  }
+  assert([...edges.values()].every(e => e.count === 2 && e.direction === 0), 'tooth collision cap is not watertight and consistently wound');
+}
+
+console.log('Facial animation tests passed:', { words: words.length, peakJaw: +peak.toFixed(3), tongueConstraints: 'ok' });
