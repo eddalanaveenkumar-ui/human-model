@@ -1,8 +1,9 @@
 import { V3, Q4, clamp, lerp, ss, damp, rotX, rotY, rotZ } from '../core/math.js';
 import { BufferAttribute, BufferGeometry } from 'three';
 import { MeshBVH } from 'three-mesh-bvh';
-import { textToVisemes, normalizeTimeline, getViseme, DEFAULT_SPEECH_TEXT } from './Visemes.js';
+import { textToVisemes, normalizeTimeline, getViseme, normalizePhoneme, DEFAULT_SPEECH_TEXT } from './Visemes.js';
 import { updateFacialUniforms } from './FacialShader.js';
+import { EmotionSystem, parseEmotionMarkup } from './Emotions.js';
 
 export const FACIAL_DEFAULTS = Object.freeze({
   jawExcursion: 1,
@@ -12,6 +13,10 @@ export const FACIAL_DEFAULTS = Object.freeze({
   tongueMobility: 1,
   coarticulation: .68,
   asymmetry: .08,
+  emotionAsymmetry: .08,
+  emotionSkinFlushing: 1,
+  microExpressions: false,
+  audioEmotion: false,
   jawInertia: .72,
   collisionClearance: .0012, // metres; converted to decimetres at the mesh boundary
 });
@@ -36,6 +41,36 @@ const blank = () => Object.fromEntries(STATE_FIELDS.map(k => [k, 0]));
 const targetBlank = () => Object.fromEntries([...TARGET_FIELDS, 'closure', 'release'].map(k => [k, 0]));
 const copyInto = (out, a, scale = 1) => { for (const k of Object.keys(out)) out[k] = (a[k] || 0) * scale; return out; };
 const mixInto = (out, a, b, t) => { for (const k of Object.keys(out)) out[k] = lerp(a[k] || 0, b[k] || 0, t); return out; };
+// Emotional lower-face bias never reverses a critical viseme. During speech the
+// emotional component is attenuated; opposing motion can only add a small trace,
+// while the upper face remains fully emotional.
+const layerValue = (current, emotional, critical = 0, min = -1.5, max = 1.5) => {
+  const c = clamp(critical);
+  // At a critical phone the authored viseme is the final authority. In
+  // transition frames an opposing emotional muscle can only add a small trace;
+  // it may never cancel the speech target.
+  if (c >= .95) return current;
+  const e = emotional * (1 - c);
+  if (current !== 0 && e !== 0 && Math.sign(current) !== Math.sign(e)) {
+    // Limit opposition to 35% of the authored magnitude. In particular, a
+    // transition frame must not flip the sign or erase a lip/tongue target.
+    const softened = current + e * .35, retained = current * .65;
+    const limited = current > 0 ? clamp(softened, retained, current) : clamp(softened, current, retained);
+    return clamp(limited, min, max);
+  }
+  return clamp(current + e, min, max);
+};
+
+/** Speech-specific protection masks. These are intentionally phoneme-specific:
+ * a generic plosive flag would incorrectly suppress /t/ and /k/ lip motion. */
+export function speechProtection(token, activity = 1) {
+  const p = normalizePhoneme(token), a = clamp(activity), mask = a > .001 ? ss(0, .08, a) : 0;
+  const bilabial = mask * (p === 'p' || p === 'b' || p === 'm' ? 1 : 0);
+  const labiodental = mask * (p === 'f' || p === 'v' ? 1 : 0);
+  const sibilant = mask * (p === 's' || p === 'z' ? 1 : 0);
+  const rounded = mask * (p === 'u' || p === 'o' ? 1 : 0);
+  return { phoneme: p, activity: a, bilabial, labiodental, sibilant, rounded, guard: Math.max(bilabial, labiodental, sibilant, rounded) };
+}
 const hash = (seed, n) => { const x = Math.sin(seed * 127.1 + n * 311.7) * 43758.5453; return x - Math.floor(x); };
 
 function rawTarget(viseme, energy = .55, stress = .5, out = targetBlank()) {
@@ -261,6 +296,8 @@ export class FacialAnimation {
     this._oralProxies = buildOralProxies(model);
     this.params = { ...FACIAL_DEFAULTS, ...(options.params || {}) };
     this.seed = options.seed ?? model?.state?.seed ?? 1;
+    this.emotions = new EmotionSystem({ seed: this.seed, params: this.params });
+    this.emotionState = this.emotions.state;
     this.time = 0; this.duration = 0; this.timeline = []; this.playing = false; this.loop = false;
     this.manual = false; this.autoDemo = false; this.audio = null;
     this.state = blank(); this.target = targetBlank(); this.filtered = targetBlank();
@@ -272,9 +309,13 @@ export class FacialAnimation {
     this.setParameters(this.params);
   }
 
-  setSeed(seed) { this.seed = seed ?? 1; this._nextBlink = this.time + 2 + hash(this.seed, 4) * 3; }
+  setSeed(seed) { this.seed = seed ?? 1; if (this.emotions) this.emotions.seed = this.seed; this._nextBlink = this.time + 2 + hash(this.seed, 4) * 3; }
   setParameters(patch = {}) {
-    for (const k of Object.keys(FACIAL_DEFAULTS)) if (patch[k] !== undefined && Number.isFinite(+patch[k])) this.params[k] = +patch[k];
+    for (const k of Object.keys(FACIAL_DEFAULTS)) {
+      if (patch[k] === undefined) continue;
+      if (k === 'microExpressions' || k === 'audioEmotion') this.params[k] = !!patch[k];
+      else if (Number.isFinite(+patch[k])) this.params[k] = +patch[k];
+    }
     this.params.jawExcursion = clamp(this.params.jawExcursion, .35, 1.5);
     this.params.masticationTension = clamp(this.params.masticationTension, 0, 1.5);
     this.params.lipArticulation = clamp(this.params.lipArticulation, 0, 1.5);
@@ -282,24 +323,54 @@ export class FacialAnimation {
     this.params.tongueMobility = clamp(this.params.tongueMobility, 0, 1.5);
     this.params.coarticulation = clamp(this.params.coarticulation, 0, 1);
     this.params.asymmetry = clamp(this.params.asymmetry, 0, .15);
+    this.params.emotionAsymmetry = clamp(this.params.emotionAsymmetry ?? .08, 0, .65);
     this.params.jawInertia = clamp(this.params.jawInertia, 0, 1);
     this.params.collisionClearance = clamp(this.params.collisionClearance, .0002, .004);
+    this.params.emotionSkinFlushing = clamp(this.params.emotionSkinFlushing, 0, 1);
+    this.emotions?.setParameters(this.params);
     return this.params;
   }
 
+  // Emotion API is kept beside the speech API so existing callers can continue
+  // to use speak()/stopSpeaking() without changing their talking pipeline.
+  setEmotion(name, intensity = 1, options = {}) { this.emotions.setEmotion(name, intensity, options); return this.emotionState; }
+  setEmotions(primary, secondary, blend, intensity, options) { this.emotions.setEmotions(primary, secondary, blend, intensity, options); return this.emotionState; }
+  setVAD(valence, arousal, dominance, options) { this.emotions.setVAD(valence, arousal, dominance, options); return this.emotionState; }
+  setEmotionOverrides(patch) { return this.emotions.setEmotionOverrides(patch); }
+  triggerEmotion(name, intensity = 1, options = {}) { return this.emotions.triggerEmotion(name, intensity, options); }
+  queueEmotionCue(cue) { return this.emotions.queueEmotionCue(cue); }
+  setMicroExpressions(enabled) { return this.emotions.setMicroExpressions(enabled); }
+  setAudioMetrics(energy, pitch) { return this.emotions.setAudioMetrics(energy, pitch); }
+  enableAudioEmotion(enabled) { return this.emotions.enableAudioEmotion(enabled); }
+  setSentimentCue(cue) { return this.emotions.setSentimentCue(cue); }
+  getEmotionSnapshot() { return this.emotions.snapshot(); }
+
   setText(text, options = {}) {
-    const rate = options.rate ?? 1;
-    this.timeline = typeof text === 'string' ? textToVisemes(text, { ...options, rate }) : normalizeTimeline(text, { ...options, rate });
+    const rate = options.rate ?? 1, parsed = typeof text === 'string' ? parseEmotionMarkup(text) : { text, cues: [] };
+    const input = parsed.text;
+    this.timeline = typeof input === 'string' ? textToVisemes(input, { ...options, rate }) : normalizeTimeline(input, { ...options, rate });
     this.duration = this.timeline.length ? this.timeline[this.timeline.length - 1].end : 0;
+    const previewDuration = this.duration;
     this.time = 0; this.playing = this.duration > 0; this.loop = !!options.loop;
     this.manual = options.manual ?? true; this.autoDemo = !!options.autoDemo;
     if (options.audio) this.attachAudio(options.audio);
+    let cueScale = 1;
     if (this.audio && this.audio.duration > 0 && this.duration > 0) {
       // Audio is the clock when supplied; scale the preview timeline to its actual duration.
-      const scale = this.audio.duration / this.duration;
-      for (const s of this.timeline) { s.start *= scale; s.end *= scale; s.duration *= scale; }
+      cueScale = this.audio.duration / this.duration;
+      for (const s of this.timeline) { s.start *= cueScale; s.end *= cueScale; s.duration *= cueScale; }
       this.duration = this.audio.duration;
     }
+    this.emotions.clearEmotionCues();
+    const visibleLength = typeof input === 'string' ? input.length : 0;
+    const queue = (cue, relative = false) => {
+      const at = Number.isFinite(cue.at) ? cue.at : Number.isFinite(cue.charIndex) && visibleLength
+        ? cue.charIndex / visibleLength * previewDuration
+        : clamp((cue.index || 0) / Math.max(1, cue.sourceLength || 1)) * previewDuration;
+      this.emotions.queueEmotionCue({ ...cue, at: relative ? at * cueScale : at });
+    };
+    for (const cue of parsed.cues) queue(cue, !Number.isFinite(cue.at));
+    if (Array.isArray(input)) for (const raw of input) if (raw && (raw.emotion || raw.emote)) queue({ emotion: raw.emotion || raw.emote, intensity: raw.intensity ?? 1, at: raw.start ?? raw.time ?? 0, duration: raw.duration }, true);
     return this;
   }
   speak(text, options = {}) { return this.setText(text, { ...options, manual: true }); }
@@ -363,13 +434,27 @@ export class FacialAnimation {
     }
   }
 
+  _currentPhone() {
+    // _springJaw, _derive and _applyEmotion run in the same fixed step. Cache
+    // only the phone lookup; activity is still evaluated after filtering.
+    if (this._phoneTimeline !== this.timeline || this._phoneTime !== this.time) {
+      this._phoneTimeline = this.timeline; this._phoneTime = this.time;
+      this._phone = this.timeline.find(v => this.time >= v.start && this.time <= v.end);
+    }
+    return this._phone;
+  }
+  _speechInfo() {
+    return speechProtection(this._currentPhone()?.phoneme, this.filtered.activity);
+  }
+
   _springJaw(dt) {
     const p = this.params, steps = Math.max(1, Math.ceil(dt / .008)), h = dt / steps;
     const lipVelocity = (this.filtered.round - this._lastRound) / Math.max(dt, .001); this._lastRound = this.filtered.round;
-    const lead = clamp(-lipVelocity * .006, -.055, .055);
+    const protection = this._speechInfo(), lead = clamp(-lipVelocity * .006, -.055, .055) * (1 - protection.guard * .5);
     const omega = lerp(18, 9, p.jawInertia), zeta = lerp(.94, .58, p.jawInertia);
     for (let n = 0; n < steps; n++) {
-      const target = clamp(this.filtered.jaw * p.jawExcursion + lead, 0, 1.15);
+      const emotion = this.emotions?.state, speechJaw = lerp(1, emotion?.speechJaw || 1, protection.activity * (1 - protection.guard));
+      const target = clamp(this.filtered.jaw * p.jawExcursion * speechJaw + lead, 0, 1.15);
       const a = (target - this.jawSpring.x) * omega * omega - 2 * zeta * omega * this.jawSpring.v;
       this.jawSpring.v += a * h; this.jawSpring.x += this.jawSpring.v * h;
       if (this.jawSpring.x < 0) { this.jawSpring.x = 0; this.jawSpring.v = Math.max(0, this.jawSpring.v) * .18; }
@@ -383,7 +468,9 @@ export class FacialAnimation {
     s.wide = ss(.35, 1.05, s.jaw);
     s.protrusion = clamp(f.round * .22 + s.wide * .72 + f.tongueProtrude * .18, 0, 1);
     s.lateral = clamp(f.tongueLateral * .25 + Math.sin(t * 2.3 + this.seed) * s.wide * p.asymmetry, -.3, .3);
-    const lip = p.lipArticulation, elasticity = p.cheekElasticity, mobility = p.tongueMobility, tension = p.masticationTension;
+    const emotion = this.emotions?.state, protection = this._speechInfo();
+    const speechLip = lerp(1, emotion?.speechLip || 1, protection.activity * (1 - protection.guard));
+    const lip = p.lipArticulation * speechLip, elasticity = p.cheekElasticity, mobility = p.tongueMobility, tension = p.masticationTension;
     s.round = f.round * lip; s.protrude = f.protrude * lip; s.spread = f.spread * lip; s.press = f.press * lip;
     s.upperRaise = f.upperRaise * lip; s.lowerDrop = f.lowerDrop * lip; s.lowerRoll = f.lowerRoll * lip; s.labiodental = f.labiodental * lip;
     const asymL = 1 + (hash(this.seed, 1) - .5) * 2 * p.asymmetry, asymR = 1 + (hash(this.seed, 2) - .5) * 2 * p.asymmetry;
@@ -401,7 +488,7 @@ export class FacialAnimation {
     s.suprahyoid = s.digastric * .72; s.throat = s.digastric * .45;
     s.tongueTip = f.tongueTip * mobility; s.tongueBlade = f.tongueBlade * mobility; s.tongueDorsum = f.tongueDorsum * mobility; s.tongueRoot = f.tongueRoot * mobility;
     s.tongueProtrude = f.tongueProtrude * mobility; s.tongueRetract = f.tongueRetract * mobility; s.tongueGroove = f.tongueGroove * mobility; s.tongueBunch = f.tongueBunch * mobility; s.tongueLateral = f.tongueLateral * mobility;
-    s.energy = clamp(f.energy * f.activity); s.stress = clamp(f.stress * f.activity); s.activity = clamp(f.activity);
+    s.energy = clamp(f.energy * f.activity * (emotion?.speechEnergy || 1)); s.stress = clamp(f.stress * f.activity * (emotion?.speechTension || 1)); s.activity = clamp(f.activity);
     s.closure = f.closure; s.release = f.release;
     // Prosody is intentionally small: a stressed syllable gets a brow accent and a
     // micro-nod, not a large head animation that fights the locomotion pose.
@@ -412,18 +499,70 @@ export class FacialAnimation {
     if (t > this._nextBlink) { this._blinkStart = t; this._nextBlink = t + 2.8 + hash(this.seed, Math.floor(t * 10)) * 3.8; }
     const b = (t - this._blinkStart) / .20;
     s.blink = b >= 0 && b < 1 ? (b < .35 ? ss(0, .35, b) : 1 - ss(.35, 1, b)) : 0;
+    this._applyEmotion(dt);
+  }
+
+  /** Layer emotional lower-face muscles over the filtered viseme state. The
+   * current viseme supplies the protection weights; upper-face channels are
+   * mapped separately in poseUnits and are never attenuated by speech. */
+  _applyEmotion(dt) {
+    const e = this.emotions?.state; if (!e) return;
+    const s = this.state, protection = this._speechInfo(), activity = protection.activity;
+    // A critical phone gets no emotional lower-face offset. During transitions
+    // the guard fades continuously, so there is no visible pop at a phoneme edge.
+    const lower = 1 - protection.guard, ordinary = activity * .04;
+    this._emotionGuard = protection.guard;
+    const layer = (current, value, protect = 0, min = -1.5, max = 1.5) =>
+      layerValue(current, value * lower, Math.max(ordinary, protection.guard, protect), min, max);
+    s.cornerUpL = layer(s.cornerUpL, e.cornerUpL * .48 - e.cornerDownL * .42, 0, -1.2, 1.2);
+    s.cornerUpR = layer(s.cornerUpR, e.cornerUpR * .48 - e.cornerDownR * .42, 0, -1.2, 1.2);
+    s.cornerL = layer(s.cornerL, e.cornerSideL * .28, 0, -1.2, 1.2);
+    s.cornerR = layer(s.cornerR, e.cornerSideR * .28, 0, -1.2, 1.2);
+    s.upperRaise = layer(s.upperRaise, e.upperLipRaise * .52, 0, 0, 1.3);
+    // Stretch has its own authored pose unit; it is not conflated with spreading.
+    s.spread = layer(s.spread, (e.lipSpread + e.upperLipBackward + e.lowerLipBackward) * .22, 0, 0, 1.3);
+    s.lowerDrop = layer(s.lowerDrop, e.lowerLipDrop * .48, 0, 0, 1.3);
+    s.lowerRoll = layer(s.lowerRoll, e.lowerLipRoll * .28 + e.lowerLipForward * .12, 0, 0, 1.3);
+    s.labiodental = layer(s.labiodental, e.lowerLipTuck * .45 + e.lipBite * .25, 0, 0, 1.3);
+    s.press = layer(s.press, e.lipPress * .35, 0, 0, 1.3);
+    s.round = layer(s.round, e.lipRound * .32, 0, 0, 1.3);
+    s.protrude = layer(s.protrude, (e.lipProtrude + e.upperLipForward) * .42, 0, 0, 1.3);
+    const elasticity = this.params.cheekElasticity;
+    s.cheekCompression = layer(s.cheekCompression, e.cheekCompression * .45 * elasticity, 0, 0, 1.3);
+    s.cheekPuff = layer(s.cheekPuff, e.cheekPuff * .50 * elasticity, 0, 0, 1.3);
+    s.cheekStretch = layer(s.cheekStretch, e.cheekStretch * .35 * elasticity, 0, 0, 1.3);
+    s.nasolabial = layer(s.nasolabial, e.nasolabial * .40 * elasticity, 0, 0, 1.3);
+    s.masseter = layer(s.masseter, (e.masseter + e.jawClench * .25) * .55, 0, 0, 1.4);
+    s.temporalis = layer(s.temporalis, e.temporalis * .45, 0, 0, 1.4);
+    s.digastric = layer(s.digastric, e.jawOpen * .25 + e.platysma * .15, 0, 0, 1.4);
+    s.suprahyoid = s.digastric * .72; s.throat = clamp(s.throat + e.throatTension * .50 * lower, 0, 1.4);
+    s.tongueBunch = layer(s.tongueBunch, e.tongueTension * .25, 0, -1.5, 1.5);
+    // The spring owns speech jaw motion; emotional opening/clenching is only an
+    // additive offset and is zero throughout a protected phone.
+    s.jaw = clamp(s.jaw + (e.jawOpen * .30 - e.jawClench * .08 - e.jawRetract * .04) * lower, 0, 1.15);
+    s.wide = ss(.35, 1.05, s.jaw);
+    s.emotionSmile = clamp(((e.cornerUpL + e.cornerUpR) * .35 + (e.cheekUpL + e.cheekUpR) * .18) * lower, 0, 1);
+    // The legacy concern uniform also pulls the mouth corners. Keep its brow
+    // signal in the pose units, but guard this particular lower-face shader term.
+    s.emotionConcern = clamp(((e.browInnerUpL + e.browInnerUpR) * .18 + (e.cornerDownL + e.cornerDownR) * .18) * lower, 0, 1);
+    s.emotionCheekRaise = (e.cheekUpL + e.cheekUpR) * .5 * lower;
+    s.chinCompression = clamp(e.chinCompression * lower, 0, 1); s.cornerRetract = clamp((e.cornerRetract + e.lipBite * .5) * lower, 0, 1);
   }
 
   update(dt, active = this.playing) {
     dt = clamp(Number.isFinite(dt) ? dt : 0, 0, .1);
     if (this.audio) this.time = Number.isFinite(this.audio.currentTime) ? this.audio.currentTime : this.time;
-    else this.time += dt;
-    if (active && this.timeline.length && this.duration > 0) {
+    const speaking = !!(active && this.playing && this.timeline.length && this.duration > 0);
+    this.emotions.update(dt, { speechTime: this.time, speaking });
+    // Emotion can change articulation rate between words, but an audio clock is
+    // never scaled: audible speech and its timeline remain synchronized.
+    if (!this.audio) this.time += dt * clamp(this.emotions.state.speechRate || 1, .65, 1.5);
+    if (speaking && this.timeline.length && this.duration > 0) {
       if (this.time >= this.duration) {
         if (this.loop) this.time %= this.duration;
         else { this.time = this.duration; this.playing = false; active = false; }
       }
-    } else if (!active) this.time += 0; // keep an external audio clock deterministic
+    }
     const target = active && this.playing ? this._targetAt(this.time, this.target) : copyInto(this.target, this._rest);
     this._filter(target, dt); this._springJaw(dt); this._derive(dt);
     return this.state;
@@ -451,6 +590,31 @@ export class FacialAnimation {
     add('LeftInnerBrowUp', s.browAccent * s.asymL); add('RightInnerBrowUp', s.browAccent * s.asymR);
     add('LeftOuterBrowUp', s.browAccent * .45 * s.asymL); add('RightOuterBrowUp', s.browAccent * .45 * s.asymR);
     add('LeftUpperLidClosed', s.blink * .12 * s.asymL); add('RightUpperLidClosed', s.blink * .12 * s.asymR);
+    const e = this.emotions?.state;
+    if (e) {
+      // Every pose name below is present in assets/core.js meta.pose. Unsupported
+      // anatomical detail is handled by the bounded shader, never emitted as a
+      // silently ignored unit.
+      const lower = 1 - (this._emotionGuard || 0);
+      add('LeftInnerBrowUp', e.browInnerUpL * s.asymL); add('RightInnerBrowUp', e.browInnerUpR * s.asymR);
+      add('LeftOuterBrowUp', e.browOuterUpL * s.asymL); add('RightOuterBrowUp', e.browOuterUpR * s.asymR);
+      add('LeftBrowDown', e.browDownL + e.browKnit * .20); add('RightBrowDown', e.browDownR + e.browKnit * .20);
+      add('LeftUpperLidClosed', (e.upperLidClose + e.eyeSquint * .20 + e.blink * .75) * s.asymL);
+      add('RightUpperLidClosed', (e.upperLidClose + e.eyeSquint * .20 + e.blink * .75) * s.asymR);
+      add('LeftUpperLidOpen', e.upperLidOpen * s.asymL); add('RightUpperLidOpen', e.upperLidOpen * s.asymR);
+      add('LeftLowerLidUp', (e.lowerLidUp + e.eyeSquint * .35) * s.asymL);
+      add('RightLowerLidUp', (e.lowerLidUp + e.eyeSquint * .35) * s.asymR);
+      add('LeftCheekUp', e.cheekUpL * .65 * lower); add('RightCheekUp', e.cheekUpR * .65 * lower);
+      add('NoseWrinkler', e.noseWrinkle);
+      add('UpperLipStretched', e.upperLipStretch * .35 * lower);
+      add('MouthLeftPlatysma', e.platysma * .35 * lower); add('MouthRightPlatysma', e.platysma * .35 * lower);
+      add('ChinForward', -e.jawRetract * .10 * lower);
+      const yaw = e.gazeYaw + (e.saccadeX || 0), pitch = e.gazePitch + (e.saccadeY || 0);
+      if (yaw >= 0) { add('LeftEyeturnRight', yaw * .55); add('RightEyeturnRight', yaw * .55); }
+      else { add('LeftEyeturnLeft', -yaw * .55); add('RightEyeturnLeft', -yaw * .55); }
+      if (pitch >= 0) { add('LeftEyeDown', pitch * .55); add('RightEyeDown', pitch * .55); }
+      else { add('LeftEyeUp', -pitch * .55); add('RightEyeUp', -pitch * .55); }
+    }
     return u;
   }
 
@@ -467,6 +631,14 @@ export class FacialAnimation {
       rig.addFaceRotation('tongue06.R', rotY(-s.tongueGroove * .035));
     }
     if (rig.setFaceTranslation) rig.setFaceTranslation('jaw', V3(s.lateral * .0012, -s.protrusion * .0006, s.protrusion * .0022));
+    const e = this.emotions?.state;
+    if (e && rig.addFaceRotation) {
+      // Eye pose units are mapped in poseUnits; the controller composes its
+      // ordinary look-at rotation afterwards. Head/neck remain local corrective
+      // rotations so locomotion and motion-clip poses are not overwritten.
+      rig.addFaceRotation('head', rotX((e.headPitch || 0) * .12 + (e.nod || 0) * .035).multiply(rotY((e.headYaw || 0) * .14)).multiply(rotZ((e.headRoll || 0) * .055 + (e.headLean || 0) * .025 + (e.headTremor || 0))));
+      rig.addFaceRotation('neck', rotX((e.neckPitch || 0) * .07 + (e.neckTension || 0) * .012).multiply(rotY((e.neckYaw || 0) * .05)).multiply(rotZ((e.headRoll || 0) * .025)));
+    }
   }
 
   /** Update the small tongue cage on the CPU; the face itself remains GPU-deformed.
@@ -600,14 +772,15 @@ export class FacialAnimation {
   apply(rig = this.rig, baseUnits = {}) {
     const units = this.poseUnits(baseUnits);
     if (rig) { rig.setFace(units); this._applyTransforms(rig); }
-    updateFacialUniforms(this.uniforms, this.state, this.params); this._updateTongue();
+    updateFacialUniforms(this.uniforms, this.state, this.params, this.emotions?.state); this._updateTongue();
     return units;
   }
 
   snapshot() {
     const s = this.state;
     return {
-      time: this.time, playing: this.playing, phoneme: this.timeline.find(v => this.time >= v.start && this.time <= v.end)?.phoneme || '_',
+      time: this.time, playing: this.playing, phoneme: this._currentPhone()?.phoneme || '_',
+      emotion: this.emotions?.snapshot(),
       jaw: s.jaw, tmj: { hinge: s.jaw, protrusion: s.protrusion, lateral: s.lateral },
       muscles: { masseter: s.masseter, temporalis: s.temporalis, pterygoid: s.pterygoid, digastric: s.digastric, suprahyoid: s.suprahyoid },
       lips: { round: s.round, protrude: s.protrude, press: s.press, upperRaise: s.upperRaise, lowerDrop: s.lowerDrop, labiodental: s.labiodental },

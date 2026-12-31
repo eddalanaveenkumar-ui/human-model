@@ -43,6 +43,15 @@ export class HumanController {
   }
   stopSpeaking() { this.face.talk = false; this.speech.stop(); }
   setFaceParameters(patch) { this.speech.setParameters(patch); this.faceControls = this.speech.params; return this.faceControls; }
+  // Emotion hooks deliberately sit beside, not inside, the talking API.
+  setEmotion(name, intensity = 1, options = {}) { this.speech.setEmotion(name, intensity, options); return this.speech.emotionState; }
+  setEmotions(primary, secondary, blend = .5, intensity = 1, options = {}) { this.speech.setEmotions(primary, secondary, blend, intensity, options); return this.speech.emotionState; }
+  setVAD(valence, arousal, dominance, options = {}) { this.speech.setVAD(valence, arousal, dominance, options); return this.speech.emotionState; }
+  setEmotionOverrides(patch) { return this.speech.setEmotionOverrides(patch); }
+  setMicroExpressions(enabled) { return this.speech.setMicroExpressions(enabled); }
+  setAudioMetrics(energy, pitch) { return this.speech.setAudioMetrics(energy, pitch); }
+  enableAudioEmotion(enabled) { return this.speech.enableAudioEmotion(enabled); }
+  getEmotionSnapshot() { return this.speech.emotions.snapshot(); }
   /** call after every shape / outfit change */
   rebuild(s) { this.s = s; this.speech?.setSeed(s.seed); this.headUp = undefined; this.rig.rebind(); this.motion?.rebind(); this._qn = null; this.mass = this.model.volume() * (1.005 + (s.muscle - s.weight) * .03); this.fem = 1 - s.gender; if (this.ragdoll.active) { this.ragdoll.stop(); this.setState('ground'); } this.ragdoll.build(this.mass); this.move.resize(this.model.heightM, this.mass); this.body.configure(s); this.body.reset(); this.feet.reset(); this._pose(1 / 60); this.rig.commit(); this.skin.update(); this.hair.setup(); this.cloth.setup(); this.acc.setup(s); this._reset = true; this._secondary(1 / 60); }
   setState(s) { if (s === this.state) return; const from = this.state; this.state = s; if (s === 'ground' && from !== 'air') { this.feet.reset(); } if (from === 'climb' || from === 'swim' || from === 'enter' || from === 'drive') this._startBlend(.35); if (s === 'swim' || s === 'climb' || s === 'enter') { this.interact.release(); this._startBlend(.35); this.feet.reset(); } }
@@ -161,6 +170,16 @@ export class HumanController {
       speech.update(dt, active);
       if (speech.manual && !speech.playing && f.talk) { f.talk = false; speech.manual = false; }
     }
+    const emotion = speech?.emotions?.state;
+    if (p && emotion) {
+      // Breathing and shoulder motion are body-pose layers, not facial morphs.
+      // Keep them small enough that they never fight the gait or motion clip.
+      const breath = clamp(emotion.breath || 0, 0, 2), bounce = clamp(emotion.shoulderBounce || 0);
+      const phase = emotion.breathPhase || 0, wave = Math.sin(phase * Math.PI * 2);
+      p.chP -= breath * .004; p.spP += breath * .002;
+      p.clavUpL += breath * .006; p.clavUpR += breath * .006;
+      p.shAL += wave * bounce * .008; p.shAR -= wave * bounce * .008;
+    }
     if (f.blink && t > (this.nb || 1)) { this.nb = t + 2.5 + Math.random() * 3.5; this.bs = t; }
     const b = (t - (this.bs ?? -9)) / .26, bl = b < 1 ? (b < .3 ? ss(0, .3, b) : 1 - ss(.3, 1, b)) : 0;
     const idle = k => Math.sin(t * k) * Math.sin(t * k * .37 + k * 5);
@@ -188,7 +207,12 @@ export class HumanController {
     }
     if (speech) speech.apply(this.rig, u); else this.rig.setFace(u);
     if (p && speech) { p.hdP += speech.state.headNod; p.nkP += speech.state.headNod * .35; }
-    const e = this.eye; if (e) for (const s of ['.L', '.R']) { const i = this.rig.bi['eye' + s]; this.rig.faceQ.set(i, Q4().setFromEuler(new THREE.Euler(-e.p, e.y, 0, 'YXZ'))); }
+    const e = this.eye; if (e) for (const s of ['.L', '.R']) {
+      const i = this.rig.bi['eye' + s], q = this.rig.faceQ.get(i) || Q4();
+      // Compose look-at gaze with emotion/pose-unit eye rotations. Assigning a
+      // new quaternion here used to erase the emotional gaze completely.
+      q.multiply(Q4().setFromEuler(new THREE.Euler(-e.p, e.y, 0, 'YXZ'))); this.rig.faceQ.set(i, q);
+    }
   }
 
   // ------------------------------------------------------------ frame
