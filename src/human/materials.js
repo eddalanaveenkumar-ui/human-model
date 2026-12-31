@@ -18,9 +18,12 @@ const VERT_BODY = `\nvRest=aRest;vRestN=objectNormal;transformed+=objectNormal*d
 const patchVert = (sh, U, part = -1, facial = false) => {
   const { facialU, ...uniforms } = U; Object.assign(sh.uniforms, uniforms);
   let head = VERT_HEAD, body = VERT_BODY;
-  if (part >= 0 && facialU) {
+  if (facialU && (part >= 0 || (part === 0 && facial))) {
+    // The body shader declares the facial uniforms too. They must be attached to
+    // the compiled program, not just to the shared material object, or all GPU
+    // lip/cheek corrections silently evaluate at zero.
     for (const [k, v] of Object.entries(facialU)) sh.uniforms[k] = v;
-    sh.uniforms.uFacePart = { value: part };
+    if (part >= 0) sh.uniforms.uFacePart = { value: part };
   }
   if (part === 0 && facial) { head += FACIAL_VERTEX_PARS; body += FACIAL_VERTEX_BODY; }
   sh.vertexShader = head + sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>' + body);
@@ -77,7 +80,7 @@ export function makeMaterials(base = null, lite = false) {
   skin.onBeforeCompile = sh => {
     patchVert(sh, skinU, 0, !lite); sh.vertexShader = 'attribute float aSex;attribute vec2 aCav;varying float vSex;varying vec2 vCav;\n' + sh.vertexShader.replace('vRest=aRest;', 'vRest=aRest;vSex=aSex;vCav=aCav;');
     sh.fragmentShader = sh.fragmentShader.replace('#include <common>', `#include <common>
-uniform sampler2D uMask,uPore,uFace;float gPore=0.;uniform vec3 uGain,uTone,uHair,uBeard,uLip,uBase,uBaseCol,uBaseCol2;uniform vec4 uP1,uP2,uP3;uniform int uMode;uniform float uFemale;uniform vec3 uColF,uColM;varying vec3 vRestN;varying float vSex;varying vec2 vCav;uniform float uMel,uSeed;
+uniform sampler2D uMask,uPore,uFace;float gPore=0.;uniform vec3 uGain,uTone,uHair,uBeard,uLip,uBase,uBaseCol,uBaseCol2;uniform vec4 uP1,uP2,uP3,uFaceEmotionB,uFaceEmotionC,uFaceEmotionD;uniform int uMode;uniform float uFemale;uniform vec3 uColF,uColM;varying vec3 vRestN;varying float vSex;varying vec2 vCav;uniform float uMel,uSeed;
 float gCloth=0.;float gLip=0.;float gAO=1.;float gH=0.;float gOil=0.;float gTear=0.;${NOISE}
 // always-on modest base layer, defined in rest-pose space (decimetres) so it never slides
 float baseLayer(vec3 p){float ax=abs(p.x),w;
@@ -131,6 +134,13 @@ if(uMode==0){
 if(uMode==3){c*=1.-cloth*.25;gCloth*=.6;}else if(uMode!=1){float seam=cloth*(1.-smoothstep(.0,.9,cloth));float weave=.92+.16*sin(p.x*420.)*sin(p.y*420.);c=mix(c,mix(uBaseCol2,uBaseCol,step(2.,p.y))*weave,cloth);}
 if(uMode==0||uMode==1){float oc=clamp(vCav.x*.62+sst(.10,.75,vCav.y)*.75,0.,1.);gAO=1.-oc*(1.-cloth*.35);vec3 deep=mix(vec3(.60,.40,.34),vec3(.52,.42,.40),uMel);c*=mix(vec3(1.),deep,oc*(1.-cloth*.5)*.72);}
 if(uMode==4)c=vSex>.5?vec3(1.,0.,1.):vec3(.02);
+// Optional emotion-dependent skin response: warm cheeks/ears and a restrained
+// pallor for fear/shock. The mask is in rest space, so it follows the face.
+float emotionHead=sst(5.7,6.2,p.y)*(1.-sst(7.9,8.2,p.y)),emotionFront=sst(.05,.65,p.z);
+float flush=uFaceEmotionC.x*emotionHead*emotionFront*(exp(-dot((vec3(ax,p.y,p.z)-vec3(.42,6.98,1.30))/vec3(.28,.24,.45),vec3(.28,.24,.45)))+.55*exp(-dot((vec3(ax,p.y,p.z)-vec3(.72,6.75,.75))/vec3(.20,.30,.40),vec3(.20,.30,.40))));
+c*=mix(vec3(1.),vec3(1.10,.72,.68),clamp(flush,0.,.65));
+float pale=uFaceEmotionC.y*emotionHead*emotionFront,grey=dot(c,vec3(.3,.55,.15));
+c=mix(c,vec3(grey)*vec3(.93,.96,1.02),clamp(pale*.45,0.,.45));
 diffuseColor.rgb=max(c,vec3(.0015));`)
       .replace('#include <roughnessmap_fragment>', lite ? 'float roughnessFactor=mix(mix(.56,.46,gOil),.82,gCloth);' : `float roughnessFactor=roughness;{float pr=texture2D(uPore,vMapUv*34.).r;float ax=abs(vRest.x),py=vRest.y;float shoulder=sst(4.5,5.0,py)*sst(5.75,5.45,py)*sst(.2,.8,ax);float collar=exp(-pow((py-5.28)/.22,2.))*sst(0.,.5,vRest.z)*sst(1.6,1.3,ax);float dry=sst(2.9,3.4,ax)*sst(4.7,4.3,ax)+sst(-3.6,-4.4,py)*sst(-7.4,-7.0,py)+sst(3.0,3.16,ax)*sst(3.4,3.25,ax)*.6;
  roughnessFactor=mix(.60,.43,gOil)-uP2.x*.16*(.35+gOil+.5*shoulder)-.085*shoulder-.07*collar+.10*dry+(.55-pr)*.22+vCav.x*.06+(fbm(vRest*7.)-.5)*.10;roughnessFactor+=gPore*.55;roughnessFactor=mix(roughnessFactor,.40,gLip);roughnessFactor=mix(roughnessFactor,.30,gTear*step(vRest.y,7.30)*.8);roughnessFactor=mix(roughnessFactor,.92,texture2D(uMask,vMapUv).r*step(.5,uP3.x));roughnessFactor-=uP3.z*.22;if(uMode==1||uMode==3)roughnessFactor=.68;roughnessFactor=clamp(mix(roughnessFactor,.82,gCloth),.16,.95);}`)

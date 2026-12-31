@@ -15,13 +15,16 @@ export function createFacialUniforms() {
     uFaceTongueB: v(),   // protrude, retract, groove, bunch
     uFaceMisc: v(),      // left/right asymmetry, speech energy, clearance (decimetres)
     uFaceEmotion: v(),   // smile, concern, chin compression, corner retraction
+    uFaceEmotionB: v(),  // nose wrinkle, nostril flare, upper-lid open/close
+    uFaceEmotionC: v(),  // blush, pallor, neck tension, organic tremor
+    uFaceEmotionD: v(),  // brow down, brow knit, cheek raise, lip bite/tuck
   };
 }
 
 const put = (uniform, a, b, c, d) => uniform.value.set(a || 0, b || 0, c || 0, d || 0);
-export function updateFacialUniforms(U, s, params = {}) {
+export function updateFacialUniforms(U, s, params = {}, emotion = null) {
   if (!U) return;
-  const clearance = (params.collisionClearance ?? .0012) * 10; // metres -> decimetres
+  const e = emotion || {}, clearance = (params.collisionClearance ?? .0012) * 10; // metres -> decimetres
   put(U.uFaceJaw, s.jaw, s.protrusion, s.lateral, s.wide);
   put(U.uFaceLipsA, s.round, s.protrude, s.press, s.upperRaise);
   put(U.uFaceLipsB, s.lowerDrop, s.lowerRoll, s.labiodental, s.spread);
@@ -31,7 +34,14 @@ export function updateFacialUniforms(U, s, params = {}) {
   put(U.uFaceTongue, s.tongueTip, s.tongueBlade, s.tongueDorsum, s.tongueRoot);
   put(U.uFaceTongueB, s.tongueProtrude, s.tongueRetract, s.tongueGroove, s.tongueBunch);
   put(U.uFaceMisc, s.asymL, s.asymR, s.energy, clearance);
-  put(U.uFaceEmotion, s.emotionSmile, s.emotionConcern, s.chinCompression, s.cornerRetract);
+  put(U.uFaceEmotion,
+    e.smile ?? s.emotionSmile ?? ((e.cornerUpL || 0) + (e.cornerUpR || 0)) * .35,
+    e.concern ?? s.emotionConcern ?? ((e.browInnerUpL || 0) + (e.browInnerUpR || 0) + (e.cornerDownL || 0) + (e.cornerDownR || 0)) * .18,
+    s.chinCompression ?? e.chinCompression ?? 0, s.cornerRetract ?? e.cornerRetract ?? 0);
+  put(U.uFaceEmotionB, e.noseWrinkle, e.nostrilFlare, e.upperLidOpen, e.upperLidClose);
+  const skin = Math.max(0, Math.min(1, params.emotionSkinFlushing ?? 1));
+  put(U.uFaceEmotionC, (e.blush || 0) * skin, (e.pallor || 0) * skin, e.neckTension, e.tremor);
+  put(U.uFaceEmotionD, ((e.browDownL || 0) + (e.browDownR || 0)) * .5, e.browKnit, s.emotionCheekRaise ?? ((e.cheekUpL || 0) + (e.cheekUpR || 0)) * .5, s.cornerRetract ?? Math.max(e.lipBite || 0, e.lowerLipTuck || 0));
 }
 
 // Rest coordinates in this file are decimetres. Use aRest, not position: morphing
@@ -39,7 +49,7 @@ export function updateFacialUniforms(U, s, params = {}) {
 // The final offset is converted back to metres by the vertex patch. All fields are
 // tapered at the mouth corners and the total displacement is bounded to prevent tearing.
 export const FACIAL_VERTEX_PARS = `
-uniform vec4 uFaceJaw,uFaceLipsA,uFaceLipsB,uFaceCorners,uFaceMuscles,uFaceCheeks,uFaceTongue,uFaceTongueB,uFaceMisc,uFaceEmotion;
+uniform vec4 uFaceJaw,uFaceLipsA,uFaceLipsB,uFaceCorners,uFaceMuscles,uFaceCheeks,uFaceTongue,uFaceTongueB,uFaceMisc,uFaceEmotion,uFaceEmotionB,uFaceEmotionC,uFaceEmotionD;
 float hfSmooth(float a,float b,float x){float t=clamp((x-a)/(b-a),0.,1.);return t*t*(3.-2.*t);}
 float hfGauss(vec3 p,vec3 c,vec3 r){vec3 q=(p-c)/r;return exp(-dot(q,q));}
 vec3 hfBodyOffset(vec3 p,vec3 n){
@@ -65,6 +75,14 @@ vec3 hfBodyOffset(vec3 p,vec3 n){
  float mass=uFaceMuscles.x,temp=uFaceMuscles.y,ptery=uFaceMuscles.z,dig=uFaceMuscles.w;
  float compression=uFaceCheeks.x,puff=uFaceCheeks.y,stretch=uFaceCheeks.z,nasolabial=uFaceCheeks.w;
  float smile=uFaceEmotion.x,concern=uFaceEmotion.y,chinPress=uFaceEmotion.z,retract=uFaceEmotion.w;
+ float noseW=uFaceEmotionB.x,nostril=uFaceEmotionB.y,lidOpen=uFaceEmotionB.z,lidClose=uFaceEmotionB.w;
+ float blush=uFaceEmotionC.x,pallor=uFaceEmotionC.y,neckTension=uFaceEmotionC.z,tremor=uFaceEmotionC.w;
+ float browDown=uFaceEmotionD.x,browKnit=uFaceEmotionD.y,cheekRaise=uFaceEmotionD.z,lipTuck=uFaceEmotionD.w;
+ float noseBridge=hfGauss(vec3(ax,p.y,p.z),vec3(0.,6.98,1.55),vec3(.22,.24,.28))*front;
+ float noseWing=hfGauss(vec3(ax,p.y,p.z),vec3(.13,6.87,1.45),vec3(.13,.13,.23))*front;
+ float brow=hfGauss(vec3(ax,p.y,p.z),vec3(.32,7.43,1.25),vec3(.28,.18,.35))*front;
+ float forehead=hfGauss(vec3(ax,p.y,p.z),vec3(0.,7.72,1.15),vec3(.55,.28,.45))*front;
+ float neck=hfGauss(vec3(ax,p.y,p.z),vec3(0.,5.72,.75),vec3(.65,.35,.65));
  vec3 d=vec3(0.);
  // Orbicularis oris: radial sphincter contraction and a forward funnel, not a uniform scale.
  vec2 radial=vec2(p.x,(p.y-6.655)*1.35);
@@ -104,6 +122,18 @@ vec3 hfBodyOffset(vec3 p,vec3 n){
  float lowerFace=hfSmooth(6.0,6.5,p.y)*(1.-hfSmooth(6.75,6.95,p.y));
  d.z+=uFaceJaw.y*lowerFace*.010;
  d.x+=uFaceJaw.z*lowerFace*side*.004;
+ // Corrective emotion detail for regions without a dedicated pose unit. These
+ // offsets are deliberately small and remain inside the same displacement bound.
+ d.y+=noseBridge*noseW*.006;
+ d.z-=noseBridge*noseW*.004;
+ d.x+=side*noseWing*nostril*.007;
+ d.z+=noseWing*nostril*.003;
+ d.y-=brow*browDown*.004;
+ d.z-=forehead*browKnit*.003;
+ d+=n*cheek*cheekRaise*.004;
+ d.y+=lip*lipTuck*.003;
+ d+=n*neck*neckTension*.003;
+ d.x+=side*neck*tremor*.0006;
  // Keep the corner region compliant and bound every corrective displacement.
  d*=1.-corner*.20;
  float dl=length(d);d*=min(1.,.045/max(dl,.0001));
@@ -114,7 +144,7 @@ vec3 hfBodyOffset(vec3 p,vec3 n){
  float qz=p.z+d.z;
  float minZ=mix(1.47,1.50,upper)+uFaceMisc.w*.15;
  d.z+=min(.020,max(0.,minZ-qz))*outer*articulate;
- return d*head;
+ return d*max(head,neck);
 }
 `;
 
