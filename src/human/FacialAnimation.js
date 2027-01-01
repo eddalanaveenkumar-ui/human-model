@@ -1,4 +1,4 @@
-import { V3, Q4, clamp, lerp, ss, damp, rotX, rotY, rotZ } from '../core/math.js';
+import { V3, clamp, lerp, ss, damp, rotX, rotY } from '../core/math.js';
 import { BufferAttribute, BufferGeometry } from 'three';
 import { MeshBVH } from 'three-mesh-bvh';
 import { textToVisemes, normalizeTimeline, getViseme, normalizePhoneme, DEFAULT_SPEECH_TEXT } from './Visemes.js';
@@ -193,10 +193,14 @@ export function toothSurfaceTriangles(T) {
   const union = (a, b) => { a = find(a); b = find(b); if (a !== b) parent[b] = a; };
   for (let f = 0; f < T.q.length; f += 4) { const a = T.q[f], b = T.q[f + 1], c = T.q[f + 2], d = T.q[f + 3]; union(a, b); union(b, c); if (d !== c) union(c, d); }
   const counts = new Uint32Array(n); for (let i = 0; i < n; i++) counts[find(i)]++;
-  const tooth = new Uint8Array(n); for (let i = 0; i < n; i++) if (counts[find(i)] < n * .25) tooth[i] = 1;
+  // Rigid oral patches carry an explicit gum mask.  This remains necessary
+  // after the upper/lower gum shell is split: a size heuristic alone could
+  // mistake one of the two smaller gum patches for a tooth.
+  const tooth = new Uint8Array(n); for (let i = 0; i < n; i++) if (!T.oralGum?.[i] && counts[find(i)] < n * .25) tooth[i] = 1;
   const face = new Uint8Array(T.nF); for (let f = 0; f < T.nF; f++) { let ok = 1; for (let c = 0; c < 4; c++) if (!tooth[T.q[f * 4 + c]]) { ok = 0; break; } face[f] = ok; }
   const components = new Map(), componentOf = new Uint32Array(n); for (let i = 0; i < n; i++) { const r = find(i); componentOf[i] = r; if (!components.has(r)) components.set(r, []); components.get(r).push(i); }
-  const out = [], triComponents = []; for (let t = 0; t < T.tris.length; t += 3) { const f = T.faceOf[t / 3]; if (!face[f]) continue; out.push(T.tris[t], T.tris[t + 1], T.tris[t + 2]); triComponents.push(componentOf[T.q[f * 4]]); }
+  const out = [], triComponents = []; for (let t = 0; t < T.tris.length; t += 3) { const f = T.faceOf[t / 3]; if (!face[f]) continue; // T.tris addresses UV-split render vertices; collision uses compact positions.
+    out.push(T.rp[T.tris[t]], T.rp[T.tris[t + 1]], T.rp[T.tris[t + 2]]); triComponents.push(componentOf[T.q[f * 4]]); }
   const result = Uint32Array.from(out); TOOTH_TRIS_CACHE.set(T, result); TOOTH_SURFACE_META.set(T, { components, componentOf, face, triComponents }); return result;
 }
 
@@ -381,7 +385,16 @@ export class FacialAnimation {
   }
   attachAudio(audio) { this.audio = audio || null; return this; }
   stop() { this.playing = false; this.autoDemo = false; this.manual = false; return this; }
-  reset() { this.stop(); this.time = 0; this.jawSpring.x = this.jawSpring.v = 0; this.state = blank(); this.filtered = targetBlank(); this.target = targetBlank(); return this; }
+  reset() {
+    this.stop(); this.time = 0; this.timeline = []; this.duration = 0; this.jawSpring.x = this.jawSpring.v = 0;
+    this.state = blank(); this.filtered = targetBlank(); this.target = targetBlank(); this._rest = targetBlank();
+    this._rest.press = .018; this._rest.masseter = .08; this._rest.temporalis = .06;
+    this._lastRound = 0; this._phoneTimeline = null; this._phoneTime = -1; this._phone = null;
+    this._nextBlink = 2 + hash(this.seed, 4) * 3; this._blinkStart = -10; this._tongueNeutral = null;
+    this.emotions?.reset();
+    if (this._oralSolve) Object.assign(this._oralSolve, { input: null, output: null, matrices: null, teethInput: null, corrections: 0 });
+    return this;
+  }
 
   _rawSample(time, out) {
     copyInto(out, this._rest);
@@ -620,8 +633,8 @@ export class FacialAnimation {
 
   _applyTransforms(rig) {
     if (!rig) return; const s = this.state;
+    if (rig.setPosture) rig.setPosture();
     if (rig.addFaceRotation) {
-      rig.addFaceRotation('jaw', Q4().multiply(rotY(s.lateral * .035)).multiply(rotZ(s.protrusion * .025)));
       rig.addFaceRotation('tongue00', rotX(s.tongueRoot * .025));
       rig.addFaceRotation('tongue01', rotX(-s.tongueDorsum * .035));
       rig.addFaceRotation('tongue02', rotX(-s.tongueBlade * .025));
@@ -630,14 +643,20 @@ export class FacialAnimation {
       rig.addFaceRotation('tongue06.L', rotY(s.tongueGroove * .035));
       rig.addFaceRotation('tongue06.R', rotY(-s.tongueGroove * .035));
     }
-    if (rig.setFaceTranslation) rig.setFaceTranslation('jaw', V3(s.lateral * .0012, -s.protrusion * .0006, s.protrusion * .0022));
+    if (rig.applyTmj) rig.applyTmj({ protrusion: s.protrusion, lateral: s.lateral });
+    else if (rig.setFaceTranslation) rig.setFaceTranslation('jaw', V3(s.lateral * .0006, -s.protrusion * .0002, s.protrusion * .0018));
     const e = this.emotions?.state;
-    if (e && rig.addFaceRotation) {
-      // Eye pose units are mapped in poseUnits; the controller composes its
-      // ordinary look-at rotation afterwards. Head/neck remain local corrective
-      // rotations so locomotion and motion-clip poses are not overwritten.
-      rig.addFaceRotation('head', rotX((e.headPitch || 0) * .12 + (e.nod || 0) * .035).multiply(rotY((e.headYaw || 0) * .14)).multiply(rotZ((e.headRoll || 0) * .055 + (e.headLean || 0) * .025 + (e.headTremor || 0))));
-      rig.addFaceRotation('neck', rotX((e.neckPitch || 0) * .07 + (e.neckTension || 0) * .012).multiply(rotY((e.neckYaw || 0) * .05)).multiply(rotZ((e.headRoll || 0) * .025)));
+    if (e && rig.setPosture) {
+      // These offsets are consumed by Rig's posture FK layer as neck/head joint
+      // angles. They are not facial corrective rotations on the skull.
+      rig.setPosture({
+        headPitch: (e.headPitch || 0) * .12 + (e.nod || 0) * .035,
+        headYaw: (e.headYaw || 0) * .14,
+        headRoll: (e.headRoll || 0) * .055 + (e.headLean || 0) * .025 + (e.headTremor || 0),
+        neckPitch: (e.neckPitch || 0) * .07 + (e.neckTension || 0) * .012,
+        neckYaw: (e.neckYaw || 0) * .05,
+        neckRoll: (e.headRoll || 0) * .025,
+      });
     }
   }
 
@@ -663,7 +682,12 @@ export class FacialAnimation {
       point[0] = neutral[o] * 10; point[1] = neutral[o + 1] * 10; point[2] = neutral[o + 2] * 10;
       deformTonguePoint(point, this.state, options);
       const ax = point[0], ay = point[1], az = point[2];
-      options.articulateOnly = false; options.proxy = this._oralProxies?.[i] || null;
+      // Tooth contact is resolved after skinning in world space. A neutral
+      // rest-space proxy is not a valid clearance surface once the jaw and head
+      // bones move, and applying it here can pull authored contacts into large,
+      // jagged per-vertex corrections. Keep the rest-space envelopes/lip guard
+      // here; resolveOralCollision() owns the actual tooth surface.
+      options.articulateOnly = false; options.proxy = null;
       constrainTonguePoint(point, this.state, options);
       if (Math.abs(point[0] - ax) + Math.abs(point[1] - ay) + Math.abs(point[2] - az) > .0001) corrections++;
       // Convert the neutral-space delta back to metres and add it to the current shape.
@@ -684,10 +708,30 @@ export class FacialAnimation {
     const part = this.model?.parts?.get('tongue'), teeth = this.model?.parts?.get('teeth'), skin = this.skin, rig = this.rig;
     if (!part?.pos || !part?.base || !teeth?.pos || !skin || !rig) return;
     const T = part.topo, n = T.nP, nt = teeth.topo.nP;
+    // A jaw/TMJ pose can move the teeth even when the tongue cage has no
+    // articulation delta. Cache the actual skinning and oral inputs instead of
+    // using `part.pos != neutral` as the only invalidation condition.
+    const state = this._oralSolve ??= { part: null, teeth: null, skin: null, input: null, output: null, matrices: null, teethInput: null, corrections: 0 };
+    if (state.part !== part || state.teeth !== teeth || state.skin !== skin) Object.assign(state, { part, teeth, skin, input: null, output: null, matrices: null, teethInput: null, corrections: 0 });
+    const same = (a, b) => { if (!a || !b || a.length !== b.length) return false; for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false; return true; };
+    const matrices = skin.M || new Float32Array(0), finish = corrections => {
+      state.corrections = corrections; if (!this.collision) return corrections;
+      const staticCorrections = this.collision.staticCorrections ?? 0;
+      this.collision.skinnedCorrections = corrections; this.collision.corrections = staticCorrections + corrections; return corrections;
+    };
+    const restore = () => {
+      if (!state.output || same(part.pos, state.output)) return;
+      part.pos.set(state.output); T.normals(part.pos, part.nor);
+      if (part.geo) { T.gather(part.pos, 3, part.geo.attributes.position.array); T.gather(part.nor, 3, part.geo.attributes.normal.array); part.geo.attributes.position.needsUpdate = part.geo.attributes.normal.needsUpdate = true; }
+    };
+    if (state.output && same(part.pos, state.output) && same(matrices, state.matrices) && same(teeth.pos, state.teethInput)) return finish(state.corrections);
+    // If a caller changed only the skeleton since the previous solve, start
+    // again from the current articulated cage rather than pushing an old result.
+    if (state.output && same(part.pos, state.output)) this._updateTongue();
+    if (state.input && same(part.pos, state.input) && same(matrices, state.matrices) && same(teeth.pos, state.teethInput)) { restore(); return finish(state.corrections); }
+    state.input = new Float32Array(part.pos); state.matrices = new Float32Array(matrices); state.teethInput = new Float32Array(teeth.pos); state.corrections = 0;
     if (!this._tongueNeutral || this._tongueNeutral.length !== n * 3) { this._tongueNeutral = new Float32Array(n * 3); T.evaluate(part.base, this._tongueNeutral); }
-    let moved = false; for (let i = 0; i < n * 3; i++) if (Math.abs(part.pos[i] - this._tongueNeutral[i]) > 1e-7) { moved = true; break; }
-    if (!moved) { this.collision.skinnedCorrections = 0; this.collision.corrections = this.collision.staticCorrections ?? this.collision.corrections; return; }
-    const collision = toothCollisionSurface(teeth.topo); if (!collision.caps.length) { this.collision.skinnedCorrections = 0; return; }
+    const collision = toothCollisionSurface(teeth.topo); if (!collision.caps.length) { state.output = new Float32Array(part.pos); return finish(0); }
     const D = this._oralDynamic ??= {}, nv = collision.vertexCount;
     if (!D.tooth || D.tooth.length !== nv * 3 || D.currentWorld?.length !== n * 3 || D.teethWorld?.length !== nt * 3 || D.tris?.length !== collision.tris.length) {
       D.neutralBase = new Float32Array(n * 3); D.neutralWorld = new Float32Array(n * 3); D.currentWorld = new Float32Array(n * 3);
@@ -750,7 +794,9 @@ export class FacialAnimation {
     const clearance = this.params.collisionClearance + .0001; let corrections = 0;
     for (let i = 0; i < n; i++) {
       const o = i * 3; let safe = null, changed = false;
-      for (let iteration = 0; iteration < 12; iteration++) {
+      // Tooth/cap edge ties can alternate adjacent normals. Keep the bounded
+      // solve long enough to settle instead of stopping on the first oscillation.
+      for (let iteration = 0; iteration < 40; iteration++) {
         nearest(D.currentWorld[o], D.currentWorld[o + 1], D.currentWorld[o + 2], D.nearA); if (!Number.isFinite(D.nearA.signed) || D.nearA.signed >= clearance) break;
         if (safe === null) { nearest(D.neutralWorld[o], D.neutralWorld[o + 1], D.neutralWorld[o + 2], D.nearB); safe = Math.min(D.nearB.signed, clearance); }
         if (D.nearA.signed >= safe) break;
@@ -765,8 +811,8 @@ export class FacialAnimation {
     if (corrections) {
       T.normals(part.pos, part.nor); if (part.geo) { T.gather(part.pos, 3, part.geo.attributes.position.array); T.gather(part.nor, 3, part.geo.attributes.normal.array); part.geo.attributes.position.needsUpdate = part.geo.attributes.normal.needsUpdate = true; }
     }
-    const staticCorrections = this.collision.staticCorrections ?? Math.max(0, this.collision.corrections - (this.collision.skinnedCorrections || 0));
-    this.collision.skinnedCorrections = corrections; this.collision.corrections = staticCorrections + corrections; return corrections;
+    state.output = new Float32Array(part.pos);
+    return finish(corrections);
   }
 
   apply(rig = this.rig, baseUnits = {}) {

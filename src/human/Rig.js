@@ -2,6 +2,7 @@
 // (flexion / abduction / rotation), twist distribution, and analytic two-bone IK.
 import * as THREE from 'three';
 import { V3, Q4, clamp, rotX, rotY, rotZ, X, Y, Z, DEG } from '../core/math.js';
+import { canCorrectFacialBone, canDriveFacialBone } from './FacialAnatomy.js';
 
 export const MAJOR = ['pelvis', 'spine', 'chest', 'neck', 'head', 'clavL', 'clavR', 'uarmL', 'uarmR', 'farmL', 'farmR', 'handL', 'handR', 'thighL', 'thighR', 'shinL', 'shinR', 'footL', 'footR', 'toeL', 'toeR'];
 const MID = Object.fromEntries(MAJOR.map((n, i) => [n, i])); export { MID };
@@ -13,6 +14,7 @@ export const lerpPose = (a, b, t, out = a) => { for (const k of POSE_KEYS) out[k
 export const copyPose = (a, b) => Object.assign(a, b);
 
 const _q = Q4(), _q2 = Q4(), _v = V3(), _v2 = V3(), _m = new THREE.Matrix4();
+const _postureQ = Q4(), _postureE = new THREE.Euler(), _savedNeck = Q4(), _savedHead = Q4(), _postureRelative = Q4();
 const basis = (dir, hinge) => { const y = dir.clone().negate().normalize(), x = hinge.clone().negate(); x.addScaledVector(y, -x.dot(y)).normalize(); const z = V3().crossVectors(x, y); return Q4().setFromRotationMatrix(_m.makeBasis(x, y, z)); };
 
 // ---------------------------------------------------------------- hands
@@ -46,7 +48,7 @@ export class Rig {
   constructor(model) {
     this.m = model; const bi = model.boneIndex, n = model.bones.length; this.n = n; this.bi = bi;
     this.wq = Array.from({ length: n }, () => Q4()); this.wp = Array.from({ length: n }, () => V3());
-    this.q = MAJOR.map(() => Q4()); this.pelvisPos = V3(0, 1, 0); this.N = {}; this.face = {}; this.faceQ = new Map(); this.faceT = new Map(); this.softOff = { belly: V3(), 'glute.L': V3(), 'glute.R': V3(), 'breast.L': V3(), 'breast.R': V3() };
+    this.q = MAJOR.map(() => Q4()); this.pelvisPos = V3(0, 1, 0); this.N = {}; this.face = {}; this.faceQ = new Map(); this.faceT = new Map(); this.posture = {}; this.softOff = { belly: V3(), 'glute.L': V3(), 'glute.R': V3(), 'breast.L': V3(), 'breast.R': V3() };
     this.corr = { 'glute.L': V3(), 'glute.R': V3() }; this.dir = {}; this.len = {}; this.rebind();
   }
   h(n) { return this.m.heads[this.bi[n]]; }
@@ -70,7 +72,8 @@ export class Rig {
   setFromPose(p, rootPos, rootQ) {
     const q = this.q, set = (i, parent, ...r) => { q[i].copy(parent); for (const x of r) q[i].multiply(x); }; const R = (P, Yw, Rl) => _q.setFromEuler(_e.set(P, Yw, Rl, 'YXZ')).clone();
     q[0].copy(rootQ).multiply(R(p.pP, p.pY, p.pR)); this.pelvisPos.set(p.px, this.standY + p.py, p.pz).applyQuaternion(rootQ).add(rootPos);
-    set(1, q[0], R(p.spP, p.spY, p.spR)); set(2, q[1], R(p.chP, p.chY, p.chR)); set(3, q[2], R(p.nkP, p.nkY, p.nkR)); set(4, q[3], R(p.hdP, p.hdY, p.hdR));
+    set(1, q[0], R(p.spP, p.spY, p.spR)); set(2, q[1], R(p.chP, p.chY, p.chR));
+    set(3, q[2], R(p.nkP, p.nkY, p.nkR)); set(4, q[3], R(p.hdP, p.hdY, p.hdR));
     for (const s of ['L', 'R']) { const k = s === 'L' ? 1 : -1, o = s === 'L' ? 0 : 1;
       set(5 + o, q[2], rotZ(k * p['clavUp' + s]), rotY(-k * p['clavFwd' + s]));
       const S = Q4().copy(q[2]).multiply(rotY(k * p['shR' + s])).multiply(rotZ(k * p['shA' + s])).multiply(rotX(-p['shF' + s])).multiply(rotY(-k * p['shT' + s])); q[7 + o].copy(S).multiply(this.N['ua' + s]);
@@ -85,10 +88,31 @@ export class Rig {
   /** full forward kinematics into this.wq / this.wp */
   compute() {
     const { bi, q, wq, wp, m } = this, H = m.heads, P = m.parent; const map = this._map ??= this._makeMap();
-    for (let i = 0; i < this.n; i++) { const p = P[i]; if (p < 0) { if (m.bones[i].name !== 'root') continue; wq[i].copy(q[0]); wp[i].copy(H[i]).sub(this.P0).applyQuaternion(q[0]).add(this.pelvisPos); continue; }
-      const f = map[i]; if (f) f(wq[i], wq[p]); else wq[i].copy(wq[p]); const fq = this.faceQ.get(i); if (fq) wq[i].multiply(fq);
-      wp[i].copy(H[i]).sub(H[p]).applyQuaternion(wq[p]).add(wp[p]);
-      const ft = this.faceT.get(i); if (ft) wp[i].add(_v.copy(ft).applyQuaternion(wq[p])); }
+    // Body retargeting writes major-joint quaternions immediately before FK.
+    // Layer emotional posture onto those fresh rotations only for this evaluation,
+    // then restore them so repeated updates cannot accumulate and clips stay intact.
+    const posture = this.posture || {};
+    const hasPosture = !!(posture.headPitch || posture.headYaw || posture.headRoll || posture.neckPitch || posture.neckYaw || posture.neckRoll);
+    const savedNeck = hasPosture ? _savedNeck.copy(q[3]) : null, savedHead = hasPosture ? _savedHead.copy(q[4]) : null;
+    if (hasPosture) {
+      _postureE.set(posture.neckPitch || 0, posture.neckYaw || 0, posture.neckRoll || 0, 'YXZ');
+      _postureQ.setFromEuler(_postureE);
+      _postureRelative.copy(savedNeck).invert().multiply(savedHead);
+      q[3].copy(savedNeck).multiply(_postureQ);
+      _postureE.set(posture.headPitch || 0, posture.headYaw || 0, posture.headRoll || 0, 'YXZ');
+      q[4].copy(q[3]).multiply(_postureRelative).multiply(_postureQ.setFromEuler(_postureE));
+    }
+    try {
+      for (let i = 0; i < this.n; i++) { const p = P[i]; if (p < 0) { if (m.bones[i].name !== 'root') continue; wq[i].copy(q[0]); wp[i].copy(H[i]).sub(this.P0).applyQuaternion(q[0]).add(this.pelvisPos); continue; }
+        const f = map[i]; if (f) f(wq[i], wq[p]); else wq[i].copy(wq[p]);
+        // This is the final guard as well as the mapper guard: a stale face
+        // quaternion can never turn a body or cranial bone into a facial control.
+        const fq = this.faceQ.get(i); if (fq && canCorrectFacialBone(m.bones[i].name)) wq[i].multiply(fq);
+        wp[i].copy(H[i]).sub(H[p]).applyQuaternion(wq[p]).add(wp[p]);
+        const ft = this.faceT.get(i); if (ft && canCorrectFacialBone(m.bones[i].name)) wp[i].add(_v.copy(ft).applyQuaternion(wq[p])); }
+    } finally {
+      if (savedNeck) { q[3].copy(savedNeck); q[4].copy(savedHead); }
+    }
     for (const n in this.softOff) wp[bi[n]].add(this.softOff[n]); for (const n in this.corr) wp[bi[n]].add(_v.copy(this.corr[n]).applyQuaternion(q[0]));
   }
   _makeMap() {
@@ -109,27 +133,47 @@ export class Rig {
       b.quaternion.copy(wq[p]).invert(); b.position.subVectors(wp[i], wp[p]).applyQuaternion(b.quaternion); b.quaternion.multiply(wq[i]); }
     m.group.updateMatrixWorld(true);
   }
-  /** facial pose units: { unitName: weight } */
+  /** Facial pose units: soft-tissue helper chains and the authored jaw-bearing
+   * units are allowed. The cranium and all body joints remain outside the facial
+   * control whitelist; the mandible stays a single rigid TMJ bone. */
   setFace(units) {
     this.faceQ.clear(); this.faceT.clear(); const P = this.m.core.meta.pose;
     for (const u in units) {
       const w = clamp(units[u], -.6, 1.3); if (Math.abs(w) < .004) continue; const o = P[u]; if (!o) continue;
       for (const b in o) {
-        const i = this.bi[b], a = o[b]; let q = this.faceQ.get(i); if (!q) this.faceQ.set(i, q = Q4());
+        const i = this.bi[b]; if (i === undefined || !canDriveFacialBone(b, u, w)) continue;
+        const a = o[b]; let q = this.faceQ.get(i); if (!q) this.faceQ.set(i, q = Q4());
         _q.set(a[0], a[1], a[2], a[3]); _q2.identity(); if (w < 0) _q.invert();
         _q2.slerp(_q, Math.abs(w)); q.multiply(_q2);
       }
     }
   }
-  /** Add a local corrective rotation without discarding the pose-unit rotations. */
+  /** Add a local corrective rotation to a soft-tissue/helper, eye, or TMJ bone.
+   * Body, neck, and cranial bones are deliberately rejected here. */
   addFaceRotation(name, q) {
+    if (!canCorrectFacialBone(name)) return;
     const i = this.bi[name]; if (i === undefined) return;
     let f = this.faceQ.get(i); if (!f) this.faceQ.set(i, f = Q4()); f.multiply(q);
   }
-  /** TMJ translation is expressed in the parent (head) rest frame and propagates to children. */
+  /** TMJ translation is expressed in the parent (head) rest frame and propagates
+   * to every lower-arch child as one rigid body. */
   setFaceTranslation(name, v) {
+    if (!canCorrectFacialBone(name)) return;
     const i = this.bi[name]; if (i === undefined) return;
     let t = this.faceT.get(i); if (!t) this.faceT.set(i, t = V3()); t.copy(v);
+  }
+  /** Small, bounded protrusion/lateral glide layered on the authored hinge.
+   * The hinge itself comes from the single jaw bone's symmetric pose quaternion. */
+  applyTmj({ protrusion = 0, lateral = 0 } = {}) {
+    const p = clamp(protrusion, 0, 1), l = clamp(lateral, -.3, .3);
+    this.addFaceRotation('jaw', rotY(l * .018));
+    this.setFaceTranslation('jaw', V3(l * .0006, -p * .0002, p * .0018));
+  }
+  /** Store emotional posture offsets for the next setFromPose() FK evaluation. */
+  setPosture(p = {}) {
+    const out = this.posture ??= {};
+    const limits = { headPitch: .35, headYaw: .60, headRoll: .25, neckPitch: .20, neckYaw: .35, neckRoll: .15 };
+    for (const k of Object.keys(limits)) out[k] = Number.isFinite(p[k]) ? clamp(p[k], -limits[k], limits[k]) : 0;
   }
 
   /** analytic two-bone IK. limb 'arm'|'leg'. target = wrist / ankle position in world space. pole = direction the joint should point to */

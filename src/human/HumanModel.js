@@ -7,6 +7,7 @@ import { Topology } from './topology.js';
 import { targetWeights, ancestry, skinRGB } from './phenotype.js';
 import { makeMaterials } from './materials.js';
 import { buildRelief, reliefDepth, faceRelief } from './Anatomy.js';
+import { buildRigidOralMesh, applyRigidOffset, rigidBodyBone } from './FacialAnatomy.js';
 import { growHair } from './Groom.js';
 import { slice } from '../core/ShaderBank.js';
 
@@ -41,7 +42,7 @@ export class HumanModel {
     this.skinCanvas = document.createElement('canvas'); this.skinCanvas.width = this.skinCanvas.height = 2048; this.skinTex = new THREE.CanvasTexture(this.skinCanvas); this.skinTex.colorSpace = THREE.SRGBColorSpace; this.skinTex.anisotropy = 8; this.mats.skin.map = this.skinTex;
     this.parts = new Map(); this.version = 0;
     const T = new Topology(core.quads, core.quadsUV, core.uv, true); this.body = this._part('body', T, null, this.mats.skin); this.body.geo.setAttribute('aSex', new THREE.BufferAttribute(new Float32Array(this.body.geo.attributes.position.count), 1)); this._relief();
-    const eyes = await this._wear('eyes', this.mats.eye, false), teeth = await this._wear('teeth', this.mats.gum, false), tongue = await this._wear('tongue', this.mats.tongue, false);
+    const eyes = await this._wear('eyes', this.mats.eye, false), teeth = await this._rigidTeeth(this.mats.gum), tongue = await this._wear('tongue', this.mats.tongue, false);
     this.mats.gum.map = await loadTexture('teeth_d'); const tm = tongue.mesh.material; tm.map = await loadTexture('tongue_d'); void teeth; const cm = new THREE.SkinnedMesh(eyes.geo, this.mats.cornea); cm.boundingSphere = BALL; cm.bind(this.skeleton, new THREE.Matrix4()); cm.frustumCulled = false; cm.renderOrder = 3; this.group.add(cm); this.mats.cornea.map = await loadTexture('eye_brown'); eyes.mesh.castShadow = false;
   }
   async _maskData() { const b = await loadBitmap('skinmask'), c = new OffscreenCanvas(b.width, b.height), x = c.getContext('2d', { willReadFrequently: true }); x.drawImage(b, 0, 0); const d = x.getImageData(0, 0, b.width, b.height).data, N = b.width; return (u, v, ch) => d[(clamp(v * N | 0, 0, N - 1) * N + clamp(u * N | 0, 0, N - 1)) * 4 + ch] / 255; } // bitmap is flipped, so v is up
@@ -61,6 +62,29 @@ export class HumanModel {
       const o = i * 4; let m = 0; for (let k = 1; k < 4; k++) if (bw[o + k] < bw[o + m]) m = k; let s = 0; for (let k = 0; k < 4; k++) if (k !== m) s += bw[o + k]; for (let k = 0; k < 4; k++) if (k !== m) bw[o + k] *= (1 - g) / (s || 1); bi[o + m] = idx; bw[o + m] = g; } };
     this.softRest = { belly: V3(0, .165, .12), 'glute.L': V3(.075, .035, -.105), 'glute.R': V3(-.075, .035, -.105) };
     blob(this.soft.belly, 0, .165, .135, .10, .075, .07, .7); for (const s of [1, -1]) blob(this.soft[s > 0 ? 'glute.L' : 'glute.R'], s * .08, .025, -.11, .07, .07, .065, .75);
+    this._facialRigidWeights();
+  }
+  /** Keep fixed cranial and mandibular bone vertices on their parent rigid
+   * body. Helper chains remain available for soft tissue, but cannot drag a
+   * fully bony vertex away from the cranium or mandible. */
+  _facialRigidWeights() {
+    const N = this.NV, V = this.V0, head = this.boneIndex.head, jaw = this.boneIndex.jaw;
+    this.faceRigid = new Float32Array(N); this.faceRigidBone = new Int16Array(N).fill(-1);
+    for (let i = 0; i < N; i++) {
+      const x = V[i * 3] * 10, y = V[i * 3 + 1] * 10, z = V[i * 3 + 2] * 10, o = i * 4;
+      let dominant = -1, strongest = 0;
+      for (let k = 0; k < 4; k++) {
+        const weight = this.bw[o + k], bone = this.bi[o + k];
+        if (weight > strongest) { strongest = weight; dominant = bone; }
+      }
+      const bone = rigidBodyBone(x, y, z, dominant, head, jaw);
+      // The shader mask follows the actual weight clamp, not the broader
+      // anatomical region. Soft tissue beside a fixed landmark remains mobile.
+      this.faceRigid[i] = bone < 0 ? 0 : 1;
+      if (bone < 0) continue;
+      this.faceRigidBone[i] = bone;
+      for (let k = 0; k < 4; k++) { this.bi[o + k] = k === 0 ? bone : 0; this.bw[o + k] = k === 0 ? 1 : 0; }
+    }
   }
   _masks() { // muscle flex masks: biceps, forearm, quads, calves
     const N = this.NV, V = this.V0, m = this.mus = new Float32Array(N * 4), J = n => this._joint(this.core.meta.bones[this.boneIndex[n]][2], V, V3());
@@ -92,12 +116,23 @@ export class HumanModel {
     const { bi, bw } = this, attr = (n, a, s) => { const b = new THREE.BufferAttribute(a, s); g.setAttribute(n, b); return b; };
     let I = bi, W = bw, rest = this.V0, mus = this.mus;
     if (bind) { const n = bind.refs.length / 3, one = bind.n = n; I = new Uint16Array(n * 4); W = new Float32Array(n * 4); rest = this._bindEval(bind, this.V0, new Float32Array(n * 3)); mus = new Float32Array(n * 4); const m = new Map();
-      for (let i = 0; i < one; i++) { m.clear(); for (let k = 0; k < 3; k++) { const w = Math.max(0, bind.w[i * 3 + k]), v = bind.refs[i * 3 + k] * 4; if (!w) continue; for (let j = 0; j < 4; j++) if (bw[v + j]) m.set(bi[v + j], (m.get(bi[v + j]) || 0) + bw[v + j] * w); for (let j = 0; j < 4; j++) mus[i * 4 + j] += this.mus[v + j] * w; }
-        const a = [...m].sort((x, y) => y[1] - x[1]).slice(0, 4), t = a.reduce((x, y) => x + y[1], 0) || 1; if (!a.length) a.push([0, 1]); a.forEach(([b, w], k) => { I[i * 4 + k] = b; W[i * 4 + k] = w / t; }); } P.base = new Float32Array(n * 3); }
+      for (let i = 0; i < one; i++) {
+        m.clear(); for (let k = 0; k < 3; k++) { const w = Math.max(0, bind.w[i * 3 + k]), v = bind.refs[i * 3 + k] * 4; if (!w) continue; for (let j = 0; j < 4; j++) if (bw[v + j]) m.set(bi[v + j], (m.get(bi[v + j]) || 0) + bw[v + j] * w); for (let j = 0; j < 4; j++) mus[i * 4 + j] += this.mus[v + j] * w; }
+        if (bind.rigidBone) { const bone = bind.rigidBone[i]; I[i * 4] = bone; W[i * 4] = 1; for (let k = 1; k < 4; k++) W[i * 4 + k] = 0; }
+        else { const a = [...m].sort((x, y) => y[1] - x[1]).slice(0, 4), t = a.reduce((x, y) => x + y[1], 0) || 1; if (!a.length) a.push([0, 1]); a.forEach(([b, w], k) => { I[i * 4 + k] = b; W[i * 4 + k] = w / t; }); }
+      }
+      P.base = new Float32Array(n * 3);
+    }
+    P.rigidOffset = bind?.rigidOffset || extra.rigidOffset || null;
+    // `base` is filled by morph() before it is used. Only the neutral rest
+    // cage exists here; morph() applies the offset to its freshly evaluated
+    // buffer so repeated shape changes cannot accumulate it.
+    if (P.rigidOffset) applyRigidOffset(P, rest);
     P.restBase = rest; const sk = topo.spreadSkin(I, W); P.skI = sk.I; P.skW = sk.W; const restP = topo.evaluate(rest, new Float32Array(topo.nP * 3)); P.rest = restP;
     attr('position', new Float32Array(nR * 3), 3); attr('normal', new Float32Array(nR * 3), 3); attr('uv', topo.uv, 2);
     attr('skinIndex', topo.gather(sk.I, 4, new Uint16Array(nR * 4)), 4); attr('skinWeight', topo.gather(sk.W, 4, new Float32Array(nR * 4)), 4);
     const rs = topo.gather(restP, 3, new Float32Array(nR * 3)); for (let i = 0; i < rs.length; i++) rs[i] *= 10; attr('aRest', rs, 3); attr('aMus', topo.gather(topo.spread(mus, 4), 4, new Float32Array(nR * 4)), 4);
+    if (name === 'body' && this.faceRigid) attr('aFaceRigid', topo.gather(topo.spread(this.faceRigid, 1), 1, new Float32Array(nR)), 1);
     if (extra.zoneFor) { const z = this._zones(topo, restP); attr('aZone', topo.gather(z, 1, new Float32Array(nR)), 1); P.zone = z; }
     g.setIndex(new THREE.BufferAttribute(topo.tris, 1));
     const mesh = P.mesh = new THREE.SkinnedMesh(g, material); mesh.name = name; mesh.boundingSphere = BALL; mesh.bind(this.skeleton, new THREE.Matrix4()); mesh.frustumCulled = false; mesh.castShadow = mesh.receiveShadow = true; this.group.add(mesh); this.parts.set(name, P); return P;
@@ -110,6 +145,10 @@ export class HumanModel {
   async _wear(key, material, subdiv, extra = {}) {
     const p = await loadPack('w_' + key); let topo = topoCache.get(key); if (!topo) topoCache.set(key, topo = new Topology(p.quads, p.quadsUV, p.uv, subdiv));
     return this._part(key, topo, { refs: p.refs, w: p.w, off: p.off, meta: p.meta }, material, { meta: p.meta, ...extra });
+  }
+  async _rigidTeeth(material) {
+    const p = await loadPack('w_teeth'), { topo, bind } = buildRigidOralMesh(p, this.core, this.boneIndex);
+    return this._part('teeth', topo, bind, material, { meta: p.meta });
   }
   remove(name) { const p = this.parts.get(name); if (!p) return; this.group.remove(p.mesh); if (p.softMesh) { this.group.remove(p.softMesh); p.softMesh.geometry.dispose(); } p.geo.dispose(); if (p.ownMat) p.mesh.material.dispose(); this.parts.delete(name); }
 
@@ -177,7 +216,7 @@ export class HumanModel {
   morph(s) {
     const { V } = this, r = this._shape(s, V); this.state = s; this.scale = r.scale; this.heightM = r.height;
     if (s.gender < .6) this._modest();
-    for (const p of this.parts.values()) if (p.bind) this._bindEval(p.bind, V, p.base);
+    for (const p of this.parts.values()) if (p.bind) { this._bindEval(p.bind, V, p.base); applyRigidOffset(p, p.base); }
     // soles (or bare feet) sit exactly on y = 0
     let lo = 9; for (let i = 0; i < 13380; i++) lo = Math.min(lo, V[i * 3 + 1]); for (const p of this.parts.values()) if (p.slot === 'shoes') for (let i = 1; i < p.base.length; i += 3) lo = Math.min(lo, p.base[i]);
     for (let i = 1; i < V.length; i += 3) V[i] -= lo; for (const p of this.parts.values()) if (p.bind) for (let i = 1; i < p.base.length; i += 3) p.base[i] -= lo; this.sole = lo;

@@ -49,10 +49,11 @@ export function updateFacialUniforms(U, s, params = {}, emotion = null) {
 // The final offset is converted back to metres by the vertex patch. All fields are
 // tapered at the mouth corners and the total displacement is bounded to prevent tearing.
 export const FACIAL_VERTEX_PARS = `
+attribute float aFaceRigid;
 uniform vec4 uFaceJaw,uFaceLipsA,uFaceLipsB,uFaceCorners,uFaceMuscles,uFaceCheeks,uFaceTongue,uFaceTongueB,uFaceMisc,uFaceEmotion,uFaceEmotionB,uFaceEmotionC,uFaceEmotionD;
 float hfSmooth(float a,float b,float x){float t=clamp((x-a)/(b-a),0.,1.);return t*t*(3.-2.*t);}
 float hfGauss(vec3 p,vec3 c,vec3 r){vec3 q=(p-c)/r;return exp(-dot(q,q));}
-vec3 hfBodyOffset(vec3 p,vec3 n){
+vec3 hfBodyOffset(vec3 p,vec3 n,float rigid){
  float ax=abs(p.x),side=p.x<0.? -1.:1.;
  float front=hfSmooth(-.15,.55,p.z);
  float head=hfSmooth(5.72,6.02,p.y)*(1.-hfSmooth(7.86,8.16,p.y));
@@ -78,9 +79,12 @@ vec3 hfBodyOffset(vec3 p,vec3 n){
  float noseW=uFaceEmotionB.x,nostril=uFaceEmotionB.y,lidOpen=uFaceEmotionB.z,lidClose=uFaceEmotionB.w;
  float blush=uFaceEmotionC.x,pallor=uFaceEmotionC.y,neckTension=uFaceEmotionC.z,tremor=uFaceEmotionC.w;
  float browDown=uFaceEmotionD.x,browKnit=uFaceEmotionD.y,cheekRaise=uFaceEmotionD.z,lipTuck=uFaceEmotionD.w;
- float noseBridge=hfGauss(vec3(ax,p.y,p.z),vec3(0.,6.98,1.55),vec3(.22,.24,.28))*front;
+ // Only the flexible lower nasal cartilage/skin may wrinkle. The upper nasal
+ // bones stay in the rigid mask and receive no procedural offset.
+ float noseBridge=hfGauss(vec3(ax,p.y,p.z),vec3(0.,6.86,1.50),vec3(.16,.12,.25))*front*(1.-hfSmooth(6.96,7.08,p.y));
  float noseWing=hfGauss(vec3(ax,p.y,p.z),vec3(.13,6.87,1.45),vec3(.13,.13,.23))*front;
- float brow=hfGauss(vec3(ax,p.y,p.z),vec3(.32,7.43,1.25),vec3(.28,.18,.35))*front;
+ // Brow motion is a soft-tissue fold below the fixed brow ridge.
+ float brow=hfGauss(vec3(ax,p.y,p.z),vec3(.32,7.34,1.25),vec3(.28,.12,.35))*front;
  float forehead=hfGauss(vec3(ax,p.y,p.z),vec3(0.,7.72,1.15),vec3(.55,.28,.45))*front;
  float neck=hfGauss(vec3(ax,p.y,p.z),vec3(0.,5.72,.75),vec3(.65,.35,.65));
  vec3 d=vec3(0.);
@@ -144,10 +148,10 @@ vec3 hfBodyOffset(vec3 p,vec3 n){
  float qz=p.z+d.z;
  float minZ=mix(1.47,1.50,upper)+uFaceMisc.w*.15;
  d.z+=min(.020,max(0.,minZ-qz))*outer*articulate;
- return d*max(head,neck);
+ return d*max(head,neck)*(1.-clamp(rigid,0.,1.));
 }
 `;
 
 export const FACIAL_VERTEX_BODY = `
-transformed+=hfBodyOffset(aRest,objectNormal)*0.1;
+transformed+=hfBodyOffset(aRest,objectNormal,aFaceRigid)*0.1;
 `;

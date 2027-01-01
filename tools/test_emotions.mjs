@@ -167,4 +167,18 @@ for (let i = 0; i < 120; i++) { malformed.update(1 / 60, true); assertFinite(mal
 assert.equal(malformed.emotions.cues[0].intensity, 1);
 const badDuration = new EmotionSystem({ seed: 9 }); badDuration.setEmotion('joy', 1, { duration: 'bad' }); badDuration.update(1 / 60, { speaking: false }); assertFinite(badDuration.state, 'bad duration');
 
-console.log('Emotion tests passed:', { presets: names.length, idle: names.length, speech: names.length, protectedPhones: protectedPhones.length });
+// A clean reset clears speech, expression and transient timing, but preserves
+// caller parameters such as region overrides and automatic micro-expressions.
+const clean = new FacialAnimation(null, null, { seed: 11, params: { microExpressions: true } });
+clean.setParameters({ emotionAsymmetry: .2 }); clean.setEmotionOverrides({ lowerFace: .4 });
+clean.setEmotion('joy', 1); clean.setText('/a/'); clean.triggerEmotion('disgust'); clean.queueEmotionCue({ emotion: 'fear', at: .1 });
+for (let i = 0; i < 60; i++) clean.update(1 / 60, true);
+clean.reset();
+assert.equal(clean.time, 0); assert.equal(clean.timeline.length, 0); assert.equal(clean.duration, 0); assert.equal(clean.playing, false);
+assert.equal(clean.jawSpring.x, 0); assert.equal(clean.state.jaw, 0); assert.equal(clean.state.cornerUpL, 0);
+assert.equal(clean.emotions.time, 0); assert.equal(clean.emotions.primary, 'neutral'); assert.equal(clean.emotions.trigger, null);
+assert.equal(clean.emotions.cues.length, 0); assert.equal(clean.emotions.breathPhase, 0); assert.equal(clean.emotions.state.jawOpen, 0);
+assert.equal(clean.emotions.overrides.lowerFace, .4); assert.equal(clean.emotions.microExpressions, true);
+assert.equal(clean.params.emotionAsymmetry, .2);
+
+console.log('Emotion tests passed:', { presets: names.length, idle: names.length, speech: names.length, protectedPhones: protectedPhones.length, cleanReset: 'ok' });
