@@ -372,6 +372,17 @@ export class EmotionSystem {
     if (params.audioEmotion !== undefined) this.audioEmotion = !!params.audioEmotion;
     return this;
   }
+  /** Clear transient expression and timing without discarding caller settings. */
+  reset() {
+    this.time = 0; this.primary = 'neutral'; this.secondary = null; this.blend = 0; this.intensity = 1; this.secondaryIntensity = 1;
+    this.mode = 'preset'; this.vad = { valence: 0, arousal: 0, dominance: 0 }; this.vadEnabled = false; this.transitionDuration = undefined;
+    this.trigger = null; this.micro = null; this.cues.length = 0; this.audioMetrics = { energy: 0, pitch: 0 }; this.breathPhase = 0;
+    this.state = blank(); this.target = blank(); this._saccadeTarget = { x: 0, y: 0 };
+    this._nextMicro = 5 + hash(this.seed, 3) * 5; this._nextBlink = 2 + hash(this.seed, 4) * 3; this._blinkStart = -10;
+    this._nextSaccade = 1 + hash(this.seed, 12) * 2;
+    this.setParameters(this.params);
+    return this.state;
+  }
   setEmotion(name, intensity = 1, options = {}) {
     if (name && typeof name === 'object') { options = name; name = options.primary ?? options.emotion ?? 'neutral'; intensity = options.intensity ?? 1; }
     const secondary = options.secondary ?? null, blend = options.blend ?? (secondary ? .5 : 0);

@@ -221,7 +221,11 @@ diffuseColor.rgb*=mix(1.,2.5,ir*(1.-smoothstep(.07,.11,r))*smoothstep(.036,.045,
   cornea.onBeforeCompile = sh => { patchVert(sh, flex); sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec3 vRest;').replace('#include <map_fragment>', `if(!(${DISC}))discard;`); };
   cornea.customProgramCacheKey = () => 'cornea';
   const gum = new THREE.MeshPhysicalMaterial({ roughness: .3, clearcoat: .6 }); gum.onBeforeCompile = sh => patchVert(sh, flex, 1); gum.customProgramCacheKey = () => 'gum';
-  const tongue = gum.clone(); tongue.onBeforeCompile = sh => patchVert(sh, flex, 2); tongue.customProgramCacheKey = () => 'tongueGum';
+  // The gum's wet clearcoat is too reflective on the broad tongue surface and
+  // washes out its atlas under the facial lights. Keep the same CPU/skin patch,
+  // but use a restrained standard tissue response for the tongue itself.
+  const tongue = new THREE.MeshStandardMaterial({ color: 0xd0d0d0, roughness: .68, metalness: 0, envMapIntensity: .25 });
+  tongue.onBeforeCompile = sh => patchVert(sh, flex, 2); tongue.customProgramCacheKey = () => 'tongueStandard';
   /** one bare material per clothes shader, for compiling ahead of time */
   cloth.kinds = () => { const T = new THREE.DataTexture(new Uint8Array(4), 1, 1); return ['cloth', 'clothn', 'shoes', 'shoesn', 'skirt'].map(key => { const m = cloth({ key }); if (key !== 'skirt') { m.map = T; if (/n$/.test(key)) m.normalMap = T; } return m; }).concat(Object.assign(card(), { map: T })); };
   return { bend, skin, skinU, cloth, hair, hairThin, hairU, strand, card, eye, eyeU, cornea, gum, tongue, flex, facialU: flex.facialU };

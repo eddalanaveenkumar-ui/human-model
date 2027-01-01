@@ -11,9 +11,14 @@ if (!C.__human) {
   C.__human = '1';
   C.skinning_pars_vertex += `
 #ifdef USE_SKINNING
-vec4 hsQ(mat3 m){ // rotation relative to the strongest bone, always well below 180 degrees
- vec4 q=.5*sqrt(max(vec4(0.),vec4(1.+m[0][0]-m[1][1]-m[2][2],1.-m[0][0]+m[1][1]-m[2][2],1.-m[0][0]-m[1][1]+m[2][2],1.+m[0][0]+m[1][1]+m[2][2])));
- q.x=m[1][2]<m[2][1]?-q.x:q.x;q.y=m[2][0]<m[0][2]?-q.y:q.y;q.z=m[0][1]<m[1][0]?-q.z:q.z;return q;}
+vec4 hsQ(mat3 m){ // stable rotation extraction: small relative turns must not lose precision
+ float r00=m[0][0],r01=m[1][0],r02=m[2][0],r10=m[0][1],r11=m[1][1],r12=m[2][1],r20=m[0][2],r21=m[1][2],r22=m[2][2];
+ vec4 q;float s;
+ if(r00+r11+r22>0.){s=2.*sqrt(max(0.,1.+r00+r11+r22));q=vec4((r21-r12)/s,(r02-r20)/s,(r10-r01)/s,.25*s);}
+ else if(r00>r11&&r00>r22){s=2.*sqrt(max(0.,1.+r00-r11-r22));q=vec4(.25*s,(r01+r10)/s,(r02+r20)/s,(r21-r12)/s);}
+ else if(r11>r22){s=2.*sqrt(max(0.,1.+r11-r00-r22));q=vec4((r01+r10)/s,.25*s,(r12+r21)/s,(r02-r20)/s);}
+ else{s=2.*sqrt(max(0.,1.+r22-r00-r11));q=vec4((r02+r20)/s,(r12+r21)/s,.25*s,(r10-r01)/s);}
+ if(q.w<0.)q=-q;return normalize(q);}
 vec4 hsMul(vec4 a,vec4 b){return vec4(a.w*b.xyz+b.w*a.xyz+cross(a.xyz,b.xyz),a.w*b.w-dot(a.xyz,b.xyz));}
 #endif`;
   C.skinbase_vertex = `
