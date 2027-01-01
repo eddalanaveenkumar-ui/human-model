@@ -38,6 +38,16 @@ Open `index.html` in Chrome, Edge, Firefox or Safari (WebGL 2). No server, insta
 
 The **Low sun** light in the Scene tab is the hardest test for a face.
 
+## Anatomical speech and optional motion layers
+
+Speech and prosody share one clock. From the browser console, `HS.speak(text, options)` accepts `rate` (playback speed), `timelineRate` (generated phoneme duration only), `audio`, `beats`, and `gestures`. Explicit viseme timestamps and durations are in seconds and are not rescaled to an audio file; live audio supplies `currentTime`. `HS.setSpeechAnalysis(...)`, `HS.setProsody(...)`, `HS.setBeatPulses(...)`, `HS.consumeSpeechCues()`, and `HS.getSpeechSnapshot()` expose the director without replacing the jaw spring.
+
+Biomechanics is **off by default**. Opt in with `HS.configureBiomechanics({ enabled: true, rhythm: true, cervical: true, digital: true })`; individual layers can be controlled with `HS.setBiomechanicsLayer(name, enabled)`. Motion clips and hand IK take priority and remove owned independent finger corrections. The final ROM guard is a safety check, not a replacement for motion or IK. TMJ glide is separately bounded to 35° hinge opening, 1.8 mm protrusion, and 0.18 mm lateral diagnostic displacement; `HS.setFaceParameters({ tmjGlide: 0 })` disables the glide channels.
+
+Crowd LOD0 and LOD1 retain tongue/teeth meshes and share a per-person facial uniform set; far LOD2 omits those small oral details and clears stale facial controls.
+
+Run the regression suites with `npm run test:facial`, `npm run test:anatomy`, and `npm run test:emotions`, then `npm run build`.
+
 ## Clothing engine
 
 Open the **Clothing** tab. It works on the woman, the man, or both side by side.
