@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { textToVisemes, normalizePhoneme, VISEME_LIBRARY } from '../src/human/Visemes.js';
-import { FacialAnimation, deformTonguePoint, constrainTonguePoint, toothSurfaceTriangles, toothCollisionSurface } from '../src/human/FacialAnimation.js';
+import { FacialAnimation, deformTonguePoint, constrainTonguePoint, toothSurfaceTriangles, toothCollisionSurface, closedComponentSignedDistance } from '../src/human/FacialAnimation.js';
+import { BufferAttribute, BufferGeometry, Vector3 } from 'three';
+import { MeshBVH } from 'three-mesh-bvh';
 import { Topology } from '../src/human/topology.js';
 import { createFacialUniforms, updateFacialUniforms } from '../src/human/FacialShader.js';
 import { Q4, V3, rotX, rotY } from '../src/core/math.js';
@@ -103,6 +105,47 @@ assert(Number.isFinite(noAsymmetry.state.lateral), 'zero asymmetry produced NaN'
     const key = a < b ? a + ',' + b : b + ',' + a, e = edges.get(key) || { count: 0, direction: 0 }; e.count++; e.direction += a < b ? 1 : -1; edges.set(key, e);
   }
   assert([...edges.values()].every(e => e.count === 2 && e.direction === 0), 'tooth collision cap is not watertight and consistently wound');
+}
+
+// Closed-component signed clearance must not borrow a normal from a different
+// disconnected tooth. Two cubes also exercise indirect-BVH triangle ownership.
+{
+  const cube = [
+    [-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
+    [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1],
+  ];
+  const faces = [
+    [4, 5, 6], [4, 6, 7], [1, 0, 3], [1, 3, 2],
+    [0, 4, 7], [0, 7, 3], [5, 1, 2], [5, 2, 6],
+    [0, 1, 5], [0, 5, 4], [3, 7, 6], [3, 6, 2],
+  ];
+  const positions = new Float32Array(16 * 3), tris = [], components = [];
+  for (let i = 0; i < 8; i++) for (let k = 0; k < 3; k++) { positions[i * 3 + k] = cube[i][k]; positions[(i + 8) * 3 + k] = cube[i][k] + (k === 0 ? 5 : 0); }
+  // Alternate the two components in the index array. Public BVH hit IDs refer to
+  // these original triangle positions, so component metadata must do the same.
+  for (let i = 0; i < faces.length; i++) {
+    tris.push(...faces[i], ...faces[i].map(v => v + 8)); components.push(0, 8);
+  }
+  const bounds = new Map();
+  for (const [root, offset] of [[0, 0], [8, 8]]) {
+    const b = { root, minX: Infinity, minY: Infinity, minZ: Infinity, maxX: -Infinity, maxY: -Infinity, maxZ: -Infinity };
+    for (let i = offset; i < offset + 8; i++) for (let k = 0; k < 3; k++) { const v = positions[i * 3 + k], min = k === 0 ? 'minX' : k === 1 ? 'minY' : 'minZ', max = k === 0 ? 'maxX' : k === 1 ? 'maxY' : 'maxZ'; b[min] = Math.min(b[min], v); b[max] = Math.max(b[max], v); }
+    bounds.set(root, b);
+  }
+  const geometry = new BufferGeometry(); geometry.setAttribute('position', new BufferAttribute(positions, 3)); geometry.setIndex(new BufferAttribute(Uint32Array.from(tris), 1));
+  const bvh = new MeshBVH(geometry, { indirect: true }), componentsArray = Uint32Array.from(components);
+  const query = (x, y, z) => closedComponentSignedDistance(bvh, new Vector3(x, y, z), componentsArray, bounds);
+  const insideFirst = query(0, 0, 0), outside = query(0, 0, 2), insideSecond = query(5, 0, 0), between = query(2.5, 0, 0);
+  const nearSecond = query(3.9, 0, 0), edgeFirst = query(-2, -2, -.75);
+  assert(insideFirst.inside && Math.abs(insideFirst.signed + 1) < 1e-6, 'inside first tooth was not negatively signed');
+  assert(!outside.inside && Math.abs(outside.signed - 1) < 1e-6, 'outside tooth was not positively signed');
+  assert(insideSecond.inside && Math.abs(insideSecond.signed + 1) < 1e-6, 'second disconnected tooth was not recognized');
+  assert(!between.inside && Math.abs(between.signed - 1.5) < 1e-6, 'between-tooth point borrowed a tooth normal');
+  assert(!nearSecond.inside && Math.abs(nearSecond.signed - .1) < 1e-6, 'near-second-tooth clearance was incorrect');
+  assert.equal(componentsArray[nearSecond.triangleIndex], 8, 'closest-point ID changed second-tooth ownership');
+  assert.equal(componentsArray[edgeFirst.triangleIndex], 0, 'closest-point ID changed first-tooth ownership at an edge');
+  assert.equal(insideFirst.triangleIndex >= 0 && componentsArray[insideFirst.triangleIndex], 0, 'indirect closest-point ID changed first-tooth ownership');
+  assert.equal(insideSecond.triangleIndex >= 0 && componentsArray[insideSecond.triangleIndex], 8, 'indirect closest-point ID changed second-tooth ownership');
 }
 
 // Rigid anatomy policy: the mandible has authored TMJ/expression units, while

@@ -1,9 +1,11 @@
 import { V3, clamp, lerp, ss, damp, rotX, rotY } from '../core/math.js';
-import { BufferAttribute, BufferGeometry } from 'three';
+import { BufferAttribute, BufferGeometry, DoubleSide, Ray } from 'three';
 import { MeshBVH } from 'three-mesh-bvh';
 import { textToVisemes, normalizeTimeline, getViseme, normalizePhoneme, DEFAULT_SPEECH_TEXT } from './Visemes.js';
 import { updateFacialUniforms } from './FacialShader.js';
 import { EmotionSystem, parseEmotionMarkup } from './Emotions.js';
+import { TMJController } from './TMJ.js';
+import { SpeechDirector, mergeSpeechSample } from './CoSpeech.js';
 
 export const FACIAL_DEFAULTS = Object.freeze({
   jawExcursion: 1,
@@ -18,6 +20,8 @@ export const FACIAL_DEFAULTS = Object.freeze({
   microExpressions: false,
   audioEmotion: false,
   jawInertia: .72,
+  prosodyLayer: 1,
+  tmjGlide: 1,
   collisionClearance: .0012, // metres; converted to decimetres at the mesh boundary
 });
 
@@ -27,6 +31,7 @@ const TARGET_FIELDS = [
   'tongueTip', 'tongueBlade', 'tongueDorsum', 'tongueRoot', 'tongueProtrude', 'tongueRetract',
   'tongueGroove', 'tongueBunch', 'tongueLateral', 'masseter', 'temporalis', 'pterygoid', 'digastric',
   'voiced', 'plosive', 'fricative', 'nasal', 'vowel', 'energy', 'stress', 'activity',
+  'headNod', 'headShake', 'headTilt', 'browRaise', 'lipPress', 'mouthTension',
 ];
 const STATE_FIELDS = [
   'jaw', 'jawVelocity', 'protrusion', 'lateral', 'wide',
@@ -35,11 +40,22 @@ const STATE_FIELDS = [
   'masseter', 'temporalis', 'pterygoid', 'digastric', 'suprahyoid',
   'tongueTip', 'tongueBlade', 'tongueDorsum', 'tongueRoot', 'tongueProtrude', 'tongueRetract',
   'tongueGroove', 'tongueBunch', 'tongueLateral', 'throat', 'energy', 'stress',
-  'headNod', 'browAccent', 'blink', 'closure', 'release', 'activity', 'asymL', 'asymR',
+  'headNod', 'headShake', 'headTilt', 'browRaise', 'browAccent', 'lipPress', 'mouthTension',
+  'tmjHinge', 'tmjProtrusion', 'tmjLateral', 'tmjMastication', 'tmjSuprahyoid',
+  'tmjHingeDegrees', 'tmjProtrusionMm', 'tmjLateralMm',
+  'blink', 'closure', 'release', 'activity', 'asymL', 'asymR',
 ];
 const blank = () => Object.fromEntries(STATE_FIELDS.map(k => [k, 0]));
 const targetBlank = () => Object.fromEntries([...TARGET_FIELDS, 'closure', 'release'].map(k => [k, 0]));
 const copyInto = (out, a, scale = 1) => { for (const k of Object.keys(out)) out[k] = (a[k] || 0) * scale; return out; };
+const sSyncTmj = (s, tm) => {
+  // TMJ diagnostics are separate from the established speech channels. In
+  // particular, do not feed the jaw spring back into itself or replace viseme
+  // masseter/digastric values with a second controller's state.
+  s.tmjHinge = tm.hinge; s.tmjProtrusion = tm.protrusion; s.tmjLateral = tm.lateral;
+  s.tmjMastication = tm.mastication; s.tmjSuprahyoid = tm.suprahyoid;
+  s.tmjHingeDegrees = tm.hingeDegrees; s.tmjProtrusionMm = tm.protrusionMm; s.tmjLateralMm = tm.lateralMm;
+};
 const mixInto = (out, a, b, t) => { for (const k of Object.keys(out)) out[k] = lerp(a[k] || 0, b[k] || 0, t); return out; };
 // Emotional lower-face bias never reverses a critical viseme. During speech the
 // emotional component is attenuated; opposing motion can only add a small trace,
@@ -181,6 +197,46 @@ function closestTriangle(p, a, b, c, out) {
   return out;
 }
 
+const TOOTH_RAY_DIRECTION = V3(.613, .377, .691).normalize();
+
+/**
+ * Signed distance to a set of closed tooth components. With the installed
+ * three-mesh-bvh API, both closest-point and ray queries report original
+ * triangle IDs (closest-point is implemented through shapecast). AABB rejection
+ * handles points outside every tooth; ray parity is only needed for the few
+ * points inside a component's bounds. The optional scratch objects keep the
+ * per-frame speech path allocation-free.
+ */
+export function closedComponentSignedDistance(bvh, point, triangleComponents, bounds, options = {}) {
+  const target = options.target || { point: V3() }, hit = options.hit || bvh.closestPointToPoint(point, target);
+  const containing = options.containing || []; containing.length = 0;
+  if (!hit) return { signed: Infinity, distance: Infinity, inside: false, containing, hit: null, triangleIndex: -1 };
+  // Public closestPointToPoint delegates to shapecast, whose indirect callback
+  // receives the original triangle ID. Do not pass it through resolveTriangleIndex:
+  // that function translates internal BVH slots, not these public hit IDs.
+  const triangleIndex = options.triangleIndex ?? hit.faceIndex;
+  const candidates = options.candidates || []; if (!options.candidates) {
+    candidates.length = 0;
+    for (const b of bounds.values()) if (point.x >= b.minX && point.x <= b.maxX && point.y >= b.minY && point.y <= b.maxY && point.z >= b.minZ && point.z <= b.maxZ) candidates.push(b.root);
+  }
+  if (candidates.length && hit.distance >= 1e-6) {
+    const direction = options.direction || TOOTH_RAY_DIRECTION, ray = options.ray || new Ray(point, direction);
+    ray.origin.copy(point); ray.direction.copy(direction);
+    const hits = bvh.raycast(ray, DoubleSide), unique = options.unique || []; unique.length = 0;
+    const counts = options.counts || new Map(); counts.clear();
+    for (const h of hits) {
+      let duplicate = false;
+      for (let i = 0; i < unique.length; i++) { const q = unique[i]; if (Math.abs(q.distance - h.distance) < 1e-7 && q.point.distanceToSquared(h.point) < 1e-14) { duplicate = true; break; } }
+      if (duplicate) continue;
+      unique.push(h); const root = triangleComponents[h.faceIndex]; if (bounds.has(root)) counts.set(root, (counts.get(root) || 0) + 1);
+    }
+    for (const root of candidates) if ((counts.get(root) || 0) % 2 === 1) containing.push(root);
+  }
+  const inside = containing.length > 0;
+  const signed = inside ? -hit.distance : hit.distance < 1e-6 && Number.isFinite(options.normalSigned) ? options.normalSigned : hit.distance;
+  return { signed, distance: hit.distance, inside, containing, hit, triangleIndex };
+}
+
 const ORAL_PROXY_CACHE = new WeakMap(); // keyed by the tongue part, never by a shared topology alone
 const TOOTH_TRIS_CACHE = new WeakMap(), TOOTH_SURFACE_META = new WeakMap(), TOOTH_COLLISION_CACHE = new WeakMap();
 /** The oral pack contains a large gum/internal shell plus separate tooth
@@ -301,6 +357,11 @@ export class FacialAnimation {
     this.params = { ...FACIAL_DEFAULTS, ...(options.params || {}) };
     this.seed = options.seed ?? model?.state?.seed ?? 1;
     this.emotions = new EmotionSystem({ seed: this.seed, params: this.params });
+    // The existing jaw spring owns hinge motion. TMJ glide has its own bounded
+    // follow-through and is disabled cleanly when tmjGlide is zero.
+    this.tmj = new TMJController({ spring: false, smoothGlide: true, params: { inertia: this.params.jawInertia, tension: this.params.masticationTension, glide: this.params.tmjGlide } });
+    this.director = new SpeechDirector({ seed: this.seed, lookahead: options.lookahead ?? .08 });
+    this._prosodyProvider = null; this._prosodyCache = { time: -1, value: null };
     this.emotionState = this.emotions.state;
     this.time = 0; this.duration = 0; this.timeline = []; this.playing = false; this.loop = false;
     this.manual = false; this.autoDemo = false; this.audio = null;
@@ -313,7 +374,7 @@ export class FacialAnimation {
     this.setParameters(this.params);
   }
 
-  setSeed(seed) { this.seed = seed ?? 1; if (this.emotions) this.emotions.seed = this.seed; this._nextBlink = this.time + 2 + hash(this.seed, 4) * 3; }
+  setSeed(seed) { this.seed = seed ?? 1; if (this.emotions) this.emotions.seed = this.seed; if (this.director) this.director.seed = this.seed; this._nextBlink = this.time + 2 + hash(this.seed, 4) * 3; }
   setParameters(patch = {}) {
     for (const k of Object.keys(FACIAL_DEFAULTS)) {
       if (patch[k] === undefined) continue;
@@ -331,6 +392,9 @@ export class FacialAnimation {
     this.params.jawInertia = clamp(this.params.jawInertia, 0, 1);
     this.params.collisionClearance = clamp(this.params.collisionClearance, .0002, .004);
     this.params.emotionSkinFlushing = clamp(this.params.emotionSkinFlushing, 0, 1);
+    this.params.prosodyLayer = clamp(this.params.prosodyLayer, 0, 1.5);
+    this.params.tmjGlide = clamp(this.params.tmjGlide, 0, 2);
+    this.tmj?.setParameters({ inertia: this.params.jawInertia, tension: this.params.masticationTension, glide: this.params.tmjGlide });
     this.emotions?.setParameters(this.params);
     return this.params;
   }
@@ -352,7 +416,13 @@ export class FacialAnimation {
   setText(text, options = {}) {
     const rate = options.rate ?? 1, parsed = typeof text === 'string' ? parseEmotionMarkup(text) : { text, cues: [] };
     const input = parsed.text;
-    this.timeline = typeof input === 'string' ? textToVisemes(input, { ...options, rate }) : normalizeTimeline(input, { ...options, rate });
+    // Explicit visemes are already timestamped. Only generated text is allowed
+    // to be fitted to an audio duration; never rescale an audio-time timeline.
+    const explicitTimeline = typeof input !== 'string' || !!options.timeline || options.timed === true;
+    // `rate` is playback speed. Only the explicit timelineRate option changes
+    // generated phoneme durations; otherwise the same rate is not applied twice.
+    const generationRate = options.timelineRate ?? 1;
+    this.timeline = typeof input === 'string' ? textToVisemes(input, { ...options, rate: generationRate }) : normalizeTimeline(input, { ...options, rate: generationRate });
     this.duration = this.timeline.length ? this.timeline[this.timeline.length - 1].end : 0;
     const previewDuration = this.duration;
     this.time = 0; this.playing = this.duration > 0; this.loop = !!options.loop;
@@ -360,11 +430,15 @@ export class FacialAnimation {
     if (options.audio) this.attachAudio(options.audio);
     let cueScale = 1;
     if (this.audio && this.audio.duration > 0 && this.duration > 0) {
-      // Audio is the clock when supplied; scale the preview timeline to its actual duration.
-      cueScale = this.audio.duration / this.duration;
-      for (const s of this.timeline) { s.start *= cueScale; s.end *= cueScale; s.duration *= cueScale; }
+      // Generated previews fit the audio once. Explicit audio timestamps remain
+      // untouched, while the audio duration still defines the playback window.
+      if (!explicitTimeline) {
+        cueScale = this.audio.duration / this.duration;
+        for (const s of this.timeline) { s.start *= cueScale; s.end *= cueScale; s.duration *= cueScale; }
+      }
       this.duration = this.audio.duration;
     }
+    if (this.audio && Number.isFinite(this.audio.currentTime)) this.time = clamp(this.audio.currentTime, 0, this.duration);
     this.emotions.clearEmotionCues();
     const visibleLength = typeof input === 'string' ? input.length : 0;
     const queue = (cue, relative = false) => {
@@ -375,23 +449,61 @@ export class FacialAnimation {
     };
     for (const cue of parsed.cues) queue(cue, !Number.isFinite(cue.at));
     if (Array.isArray(input)) for (const raw of input) if (raw && (raw.emotion || raw.emote)) queue({ emotion: raw.emotion || raw.emote, intensity: raw.intensity ?? 1, at: raw.start ?? raw.time ?? 0, duration: raw.duration }, true);
+    // The director shares the already scaled facial timeline. `timelineRate`
+    // generated the timeline above; `rate` is now solely the playback multiplier.
+    const playbackRate = rate;
+    this.director.setAnalysis({ timeline: this.timeline, audio: this.audio, duration: this.duration, mode: this.audio ? 'live' : 'text', loop: this.loop, rate: playbackRate, timelineRate: 1, beats: options.beats, gestures: options.gestures });
+    this._syncDirectorClock();
+    this._prosodyProvider = t => this.director.sample(t);
+    this._prosodyCache = { time: -1, value: null };
     return this;
   }
   speak(text, options = {}) { return this.setText(text, { ...options, manual: true }); }
   setVisemes(visemes, options = {}) { return this.setText(visemes, { ...options, manual: true }); }
+  /** Attach live audio or a preanalyzed timeline without introducing a second
+   * clock. The director samples at FacialAnimation's current audio/text time. */
+  _syncDirectorClock() {
+    if (!this.director) return;
+    this.director.time = this.time; this.director.duration = this.duration; this.director.playing = this.playing; this.director.loop = this.loop; this.director.audio = this.audio;
+  }
+  setSpeechAnalysis(input = {}, options = {}) {
+    if (typeof input === 'string' || Array.isArray(input)) return this.setText(input, { ...options, manual: true });
+    this.director.setAnalysis(input);
+    this.timeline = this.director.timeline; this.duration = this.director.duration; this.audio = this.director.audio;
+    this.time = this.director.time; this.playing = this.director.playing; this.loop = this.director.loop; this.manual = true; this.autoDemo = false;
+    this._prosodyProvider = t => this.director.sample(t); this._prosodyCache = { time: -1, value: null };
+    return this;
+  }
+  setProsodyProvider(provider) {
+    const fn = typeof provider === 'function' ? provider : null;
+    this._prosodyProvider = fn ? t => mergeSpeechSample(fn(t) || {}, this.director.prosodyOverride) : null;
+    this._prosodyCache = { time: -1, value: null }; return this;
+  }
+  setProsody(patch = null) {
+    this.director.setProsody(patch); this._prosodyOverride = { ...this.director.prosodyOverride };
+    this._prosodyCache = { time: -1, value: null }; return this;
+  }
+  setBeatPulses(beats = []) { this.director.setBeats(beats); this._prosodyCache = { time: -1, value: null }; return this.director.beats; }
+  setLookahead(seconds) { this.director.setLookahead(seconds); this._prosodyCache = { time: -1, value: null }; return this.director.lookahead; }
+  consumeSpeechCues() { this._syncDirectorClock(); return this.director.consumeCues(this.time); }
   ensureDemo(text = DEFAULT_SPEECH_TEXT, options = {}) {
     if (this.playing) return this;
     return this.setText(text, { ...options, manual: false, autoDemo: true, loop: options.loop ?? true });
   }
-  attachAudio(audio) { this.audio = audio || null; return this; }
-  stop() { this.playing = false; this.autoDemo = false; this.manual = false; return this; }
+  attachAudio(audio) {
+    this.audio = audio || null;
+    if (this.audio && Number.isFinite(this.audio.currentTime)) this.time = clamp(this.audio.currentTime, 0, this.duration || this.audio.currentTime);
+    this.director?.attachAudio(this.audio); this._syncDirectorClock(); return this;
+  }
+  stop() { this.playing = false; this.autoDemo = false; this.manual = false; this.director?.stop(); return this; }
   reset() {
     this.stop(); this.time = 0; this.timeline = []; this.duration = 0; this.jawSpring.x = this.jawSpring.v = 0;
     this.state = blank(); this.filtered = targetBlank(); this.target = targetBlank(); this._rest = targetBlank();
     this._rest.press = .018; this._rest.masseter = .08; this._rest.temporalis = .06;
     this._lastRound = 0; this._phoneTimeline = null; this._phoneTime = -1; this._phone = null;
     this._nextBlink = 2 + hash(this.seed, 4) * 3; this._blinkStart = -10; this._tongueNeutral = null;
-    this.emotions?.reset();
+    this.emotions?.reset(); this.tmj?.reset(); this.director?.reset();
+    this._prosodyOverride = null; this._prosodyProvider = null; this._prosodyCache = { time: -1, value: null };
     if (this._oralSolve) Object.assign(this._oralSolve, { input: null, output: null, matrices: null, teethInput: null, corrections: 0 });
     return this;
   }
@@ -482,9 +594,15 @@ export class FacialAnimation {
     s.protrusion = clamp(f.round * .22 + s.wide * .72 + f.tongueProtrude * .18, 0, 1);
     s.lateral = clamp(f.tongueLateral * .25 + Math.sin(t * 2.3 + this.seed) * s.wide * p.asymmetry, -.3, .3);
     const emotion = this.emotions?.state, protection = this._speechInfo();
+    const prosodyGuard = 1 - protection.guard;
+    s.headShake = damp(s.headShake, f.headShake || 0, 10, dt);
+    s.headTilt = damp(s.headTilt, f.headTilt || 0, 10, dt);
+    s.browRaise = damp(s.browRaise, f.browRaise || 0, 12, dt);
+    s.lipPress = damp(s.lipPress, (f.lipPress || 0) * prosodyGuard, 14, dt);
+    s.mouthTension = damp(s.mouthTension, (f.mouthTension || 0) * prosodyGuard, 10, dt);
     const speechLip = lerp(1, emotion?.speechLip || 1, protection.activity * (1 - protection.guard));
     const lip = p.lipArticulation * speechLip, elasticity = p.cheekElasticity, mobility = p.tongueMobility, tension = p.masticationTension;
-    s.round = f.round * lip; s.protrude = f.protrude * lip; s.spread = f.spread * lip; s.press = f.press * lip;
+    s.round = f.round * lip; s.protrude = f.protrude * lip; s.spread = f.spread * lip; s.press = clamp(f.press * lip + s.lipPress, 0, 1.5);
     s.upperRaise = f.upperRaise * lip; s.lowerDrop = f.lowerDrop * lip; s.lowerRoll = f.lowerRoll * lip; s.labiodental = f.labiodental * lip;
     const asymL = 1 + (hash(this.seed, 1) - .5) * 2 * p.asymmetry, asymR = 1 + (hash(this.seed, 2) - .5) * 2 * p.asymmetry;
     s.asymL = asymL; s.asymR = asymR;
@@ -507,7 +625,7 @@ export class FacialAnimation {
     // micro-nod, not a large head animation that fights the locomotion pose.
     const accent = Math.max(0, Math.sin(t * 7.1 + this.seed)) * s.stress;
     s.browAccent = accent * .13 + s.energy * .018;
-    const nodTarget = Math.sin(t * 5.3 + this.seed * .7) * .0035 * s.energy + accent * .006;
+    const nodTarget = (f.headNod || 0) + Math.sin(t * 5.3 + this.seed * .7) * .0035 * s.energy + accent * .006;
     s.headNod = damp(s.headNod, nodTarget, 12, dt);
     if (t > this._nextBlink) { this._blinkStart = t; this._nextBlink = t + 2.8 + hash(this.seed, Math.floor(t * 10)) * 3.8; }
     const b = (t - this._blinkStart) / .20;
@@ -568,8 +686,9 @@ export class FacialAnimation {
     const speaking = !!(active && this.playing && this.timeline.length && this.duration > 0);
     this.emotions.update(dt, { speechTime: this.time, speaking });
     // Emotion can change articulation rate between words, but an audio clock is
-    // never scaled: audible speech and its timeline remain synchronized.
-    if (!this.audio) this.time += dt * clamp(this.emotions.state.speechRate || 1, .65, 1.5);
+    // never scaled: audible speech and its timeline remain synchronized. The
+    // director's rate is applied here once, never again by a second clock.
+    if (!this.audio) this.time += dt * clamp(this.emotions.state.speechRate || 1, .65, 1.5) * clamp(this.director?.rate || 1, .25, 3);
     if (speaking && this.timeline.length && this.duration > 0) {
       if (this.time >= this.duration) {
         if (this.loop) this.time %= this.duration;
@@ -577,7 +696,36 @@ export class FacialAnimation {
       }
     }
     const target = active && this.playing ? this._targetAt(this.time, this.target) : copyInto(this.target, this._rest);
+    // Co-speech prosody shares the facial clock and is sampled once per update.
+    // It adds only small bounded accents; the existing viseme and jaw paths remain primary.
+    this._syncDirectorClock();
+    const hasProsodyOverride = this._prosodyOverride && Object.keys(this._prosodyOverride).length > 0;
+    if (this._prosodyProvider || this.director?.timeline.length || this.director?.beats.length || this.director?.gestures.length || hasProsodyOverride) {
+      if (this._prosodyCache.time !== this.time || this._prosodyCache.value === null) {
+        const raw = this._prosodyProvider?.(this.time) || this.director?.sample(this.time) || null;
+        const p = raw?.prosody || raw || {}, h = raw?.head || {};
+        const value = raw ? {
+          headNod: clamp((h.nod || 0) + (p.anticipation || 0) * (p.stress || 0) * .004 + (raw.beatPulse || 0) * .002, -.08, .08),
+          headShake: clamp(h.shake || raw.shake || 0, -.08, .08),
+          headTilt: clamp(h.tilt || raw.tilt || 0, -.06, .06),
+          browRaise: clamp((p.anticipation || 0) * (p.stress || 0) * .12 + (raw.beatPulse || 0) * .035, 0, .3),
+          lipPress: clamp(p.stress || 0, 0, 1) * .025,
+          mouthTension: clamp(p.energy || 0, 0, 1) * .035,
+        } : null;
+        this._prosodyCache = { time: this.time, value };
+      }
+      if (this._prosodyCache.value) for (const [k, v] of Object.entries(this._prosodyCache.value)) if (Number.isFinite(v)) target[k] = (target[k] || 0) + v * (this.params.prosodyLayer ?? 1);
+    }
+    // Emit each semantic gesture once, while its active interval remains in
+    // the director's head-motion sample.
+    if (active && this.playing) this.director?.consumeCues(this.time);
     this._filter(target, dt); this._springJaw(dt); this._derive(dt);
+    if (this.tmj) {
+      this.tmj.update(dt, { hinge: this.state.jaw, protrusion: this.state.protrusion, lateral: this.state.lateral, mastication: this.state.masseter, suprahyoid: this.state.digastric });
+      // The primary jaw spring is not fed back into itself. TMJ values are
+      // diagnostics and an optional glide layer, not replacements for visemes.
+      sSyncTmj(this.state, this.tmj.state);
+    }
     return this.state;
   }
 
@@ -600,8 +748,8 @@ export class FacialAnimation {
     add('TongueDown', Math.max(0, -s.tongueDorsum) * .30 + Math.max(0, -s.tongueTip) * .20);
     add('TonguePointUp', Math.max(0, s.tongueTip) * .55); add('TonguePointDown', Math.max(0, -s.tongueTip) * .45);
     if (s.tongueLateral > .001) add('TongueLeft', s.tongueLateral * .35); else if (s.tongueLateral < -.001) add('TongueRight', -s.tongueLateral * .35);
-    add('LeftInnerBrowUp', s.browAccent * s.asymL); add('RightInnerBrowUp', s.browAccent * s.asymR);
-    add('LeftOuterBrowUp', s.browAccent * .45 * s.asymL); add('RightOuterBrowUp', s.browAccent * .45 * s.asymR);
+    add('LeftInnerBrowUp', (s.browAccent + s.browRaise * .08) * s.asymL); add('RightInnerBrowUp', (s.browAccent + s.browRaise * .08) * s.asymR);
+    add('LeftOuterBrowUp', (s.browAccent * .45 + s.browRaise * .04) * s.asymL); add('RightOuterBrowUp', (s.browAccent * .45 + s.browRaise * .04) * s.asymR);
     add('LeftUpperLidClosed', s.blink * .12 * s.asymL); add('RightUpperLidClosed', s.blink * .12 * s.asymR);
     const e = this.emotions?.state;
     if (e) {
@@ -643,19 +791,21 @@ export class FacialAnimation {
       rig.addFaceRotation('tongue06.L', rotY(s.tongueGroove * .035));
       rig.addFaceRotation('tongue06.R', rotY(-s.tongueGroove * .035));
     }
-    if (rig.applyTmj) rig.applyTmj({ protrusion: s.protrusion, lateral: s.lateral });
+    if (this.tmj) this.tmj.apply(rig, this.tmj.state);
+    else if (rig.applyTmj) rig.applyTmj({ protrusion: s.protrusion, lateral: s.lateral });
     else if (rig.setFaceTranslation) rig.setFaceTranslation('jaw', V3(s.lateral * .0006, -s.protrusion * .0002, s.protrusion * .0018));
     const e = this.emotions?.state;
-    if (e && rig.setPosture) {
+    if (rig.setPosture && (e || s.headShake || s.headTilt)) {
       // These offsets are consumed by Rig's posture FK layer as neck/head joint
-      // angles. They are not facial corrective rotations on the skull.
+      // angles. They are not facial corrective rotations on the skull. Co-speech
+      // shake/tilt stays small and never replaces a motion clip's neck pose.
       rig.setPosture({
-        headPitch: (e.headPitch || 0) * .12 + (e.nod || 0) * .035,
-        headYaw: (e.headYaw || 0) * .14,
-        headRoll: (e.headRoll || 0) * .055 + (e.headLean || 0) * .025 + (e.headTremor || 0),
-        neckPitch: (e.neckPitch || 0) * .07 + (e.neckTension || 0) * .012,
-        neckYaw: (e.neckYaw || 0) * .05,
-        neckRoll: (e.headRoll || 0) * .025,
+        headPitch: ((e?.headPitch || 0) * .12 + (e?.nod || 0) * .035),
+        headYaw: (e?.headYaw || 0) * .14 + (s.headShake || 0),
+        headRoll: (e?.headRoll || 0) * .055 + (e?.headLean || 0) * .025 + (e?.headTremor || 0) + (s.headTilt || 0),
+        neckPitch: (e?.neckPitch || 0) * .07 + (e?.neckTension || 0) * .012,
+        neckYaw: (e?.neckYaw || 0) * .05,
+        neckRoll: (e?.headRoll || 0) * .025,
       });
     }
   }
@@ -733,17 +883,30 @@ export class FacialAnimation {
     if (!this._tongueNeutral || this._tongueNeutral.length !== n * 3) { this._tongueNeutral = new Float32Array(n * 3); T.evaluate(part.base, this._tongueNeutral); }
     const collision = toothCollisionSurface(teeth.topo); if (!collision.caps.length) { state.output = new Float32Array(part.pos); return finish(0); }
     const D = this._oralDynamic ??= {}, nv = collision.vertexCount;
-    if (!D.tooth || D.tooth.length !== nv * 3 || D.currentWorld?.length !== n * 3 || D.teethWorld?.length !== nt * 3 || D.tris?.length !== collision.tris.length) {
+    if (D.topology !== teeth.topo || !D.tooth || D.tooth.length !== nv * 3 || D.currentWorld?.length !== n * 3 || D.teethWorld?.length !== nt * 3 || D.tris?.length !== collision.tris.length) {
       D.neutralBase = new Float32Array(n * 3); D.neutralWorld = new Float32Array(n * 3); D.currentWorld = new Float32Array(n * 3);
       D.teethWorld = new Float32Array(nt * 3); D.tooth = new Float32Array(nv * 3); D.tris = new Uint32Array(collision.tris.length);
       D.source = new Float32Array(n * 3); D.skinOut = new Float32Array(n * 3); D.inv = new Float32Array(n * 9); D.ready = new Uint8Array(n);
       D.use = [0]; D.skinBase = [0, 0, 0]; D.skinAxis = [0, 0, 0]; D.localPoint = [0, 0, 0]; D.axisPoint = [0, 0, 0]; D.jacobian = new Float32Array(9);
-      D.volumes = new Map();
-      D.nearA = {}; D.nearB = {}; D.geometry = new BufferGeometry(); D.positionAttribute = new BufferAttribute(D.tooth, 3); D.indexAttribute = new BufferAttribute(D.tris, 1);
+      D.volumes = new Map(); D.topology = teeth.topo;
+      // Indirect BVH traversal keeps triangle IDs stable. The geometry index is
+      // allowed to change winding, but MeshBVH must never reorder those IDs.
+      D.componentOfTriangle = collision.triComponents; D.componentTriangles = new Map();
+      for (let tri = 0; tri < collision.triComponents.length; tri++) {
+        const root = collision.triComponents[tri]; if (!D.componentTriangles.has(root)) D.componentTriangles.set(root, []);
+        D.componentTriangles.get(root).push(tri);
+      }
+      D.componentBounds = new Map(); D.componentList = []; D.candidates = []; D.rayCounts = new Map(); D.rayUnique = [];
+      D.ray = new Ray(V3(), V3(.613, .377, .691).normalize()); D.boundsPoint = V3(); D.componentPoint = V3(); D.componentHit = V3();
+      D.nearA = {}; D.nearB = {}; D.componentNear = {}; D.geometry = new BufferGeometry(); D.positionAttribute = new BufferAttribute(D.tooth, 3); D.indexAttribute = new BufferAttribute(D.tris, 1);
       D.geometry.setAttribute('position', D.positionAttribute); D.geometry.setIndex(D.indexAttribute); D.bvhPoint = V3(); D.bvhTarget = { point: V3() }; D.bvh = null;
+      // A rebuilt geometry must also rebuild the BVH. In particular, an indirect
+      // BVH retains its triangle-ID buffer, so retaining it would leave the new
+      // compact/winding arrays disconnected from the query metadata.
+      D.tris.set(collision.tris);
     }
-    if (!D.vertexComponent || D.vertexComponent.length !== nv) {
-      D.vertexComponent = new Uint32Array(nv); const componentOf = TOOTH_SURFACE_META.get(teeth.topo).componentOf;
+    if (D.vertexComponentTopology !== teeth.topo || !D.vertexComponent || D.vertexComponent.length !== nv) {
+      D.vertexComponent = new Uint32Array(nv); D.vertexComponentTopology = teeth.topo; const componentOf = TOOTH_SURFACE_META.get(teeth.topo).componentOf;
       for (let i = 0; i < teeth.topo.nP; i++) D.vertexComponent[i] = componentOf[i]; for (const cap of collision.caps) D.vertexComponent[cap.vertex] = cap.component;
     }
     D.ready.fill(0); if (!D.bvh) D.tris.set(collision.tris);
@@ -761,6 +924,18 @@ export class FacialAnimation {
     // reused so this remains allocation-free during speech.
     skin.apply(teeth.pos, teeth.skI, teeth.skW, nt, D.teethWorld); D.tooth.set(D.teethWorld);
     for (const cap of collision.caps) { const c = [0, 0, 0]; for (const id of cap.loop) for (let k = 0; k < 3; k++) c[k] += D.tooth[id * 3 + k] / cap.loop.length; for (let k = 0; k < 3; k++) D.tooth[cap.vertex * 3 + k] = c[k]; }
+    // Bounds are only a broad phase: a point outside every component's AABB
+    // cannot be inside that closed tooth. This avoids raycasts for most cage
+    // vertices while retaining exact queries near and inside the oral surfaces.
+    D.componentBounds.clear(); D.componentList.length = 0;
+    for (const [root, triangles] of D.componentTriangles) {
+      let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+      for (const tri of triangles) for (let j = 0; j < 3; j++) {
+        const o = D.tris[tri * 3 + j] * 3, x = D.tooth[o], y = D.tooth[o + 1], z = D.tooth[o + 2];
+        if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y; if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+      }
+      const b = { root, minX, minY, minZ, maxX, maxY, maxZ }; D.componentBounds.set(root, b); D.componentList.push(b);
+    }
     skin.apply(part.pos, part.skI, part.skW, n, D.currentWorld);
     D.volumes.clear();
     for (let t = 0; t < D.tris.length; t += 3) {
@@ -769,14 +944,60 @@ export class FacialAnimation {
       const volume = (ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)) / 6; D.volumes.set(root, (D.volumes.get(root) || 0) + volume);
     }
     for (let t = 0; t < D.tris.length; t += 3) if ((D.volumes.get(D.vertexComponent[D.tris[t]]) || 0) < 0) { const tmp = D.tris[t + 1]; D.tris[t + 1] = D.tris[t + 2]; D.tris[t + 2] = tmp; }
-    D.positionAttribute.needsUpdate = D.indexAttribute.needsUpdate = true; D.geometry.computeBoundingBox(); if (D.bvh) D.bvh.refit(); else D.bvh = new MeshBVH(D.geometry);
+    D.positionAttribute.needsUpdate = D.indexAttribute.needsUpdate = true; D.geometry.computeBoundingBox(); if (D.bvh) D.bvh.refit(); else D.bvh = new MeshBVH(D.geometry, { indirect: true });
     const tris = D.tris, tooth = D.tooth;
-    const nearest = (x, y, z, out) => {
-      D.bvhPoint.set(x, y, z); const hit = D.bvh.closestPointToPoint(D.bvhPoint, D.bvhTarget); if (!hit) { out.signed = Infinity; return out; }
-      const t = hit.faceIndex * 3, a = tris[t] * 3, b = tris[t + 1] * 3, c = tris[t + 2] * 3;
+    const writeNearest = (x, y, z, distance, faceIndex, out) => {
+      const t = faceIndex * 3, a = tris[t] * 3, b = tris[t + 1] * 3, c = tris[t + 2] * 3;
       const abx = tooth[b] - tooth[a], aby = tooth[b + 1] - tooth[a + 1], abz = tooth[b + 2] - tooth[a + 2], acx = tooth[c] - tooth[a], acy = tooth[c + 1] - tooth[a + 1], acz = tooth[c + 2] - tooth[a + 2];
       let nx = aby * acz - abz * acy, ny = abz * acx - abx * acz, nz = abx * acy - aby * acx; const nl = Math.hypot(nx, ny, nz) || 1; nx /= nl; ny /= nl; nz /= nl;
-      out.nx = nx; out.ny = ny; out.nz = nz; out.signed = nx * (x - D.bvhTarget.point.x) + ny * (y - D.bvhTarget.point.y) + nz * (z - D.bvhTarget.point.z); out.distance = hit.distance; return out;
+      out.nx = nx; out.ny = ny; out.nz = nz; out.signed = nx * (x - D.bvhTarget.point.x) + ny * (y - D.bvhTarget.point.y) + nz * (z - D.bvhTarget.point.z);
+      out.distance = distance; out.faceIndex = faceIndex; out.component = D.componentOfTriangle[faceIndex]; return out;
+    };
+    // The closest-point vector is the signed-distance gradient. A triangle
+    // normal is only a fallback at the surface itself: on disconnected teeth,
+    // UV seams and cap edges it can belong to the wrong side of the surface.
+    const pushDirection = (x, y, z, out, inside) => {
+      const d = out.distance;
+      if (!(d > 1e-7)) return;
+      const sign = inside ? -1 : 1;
+      out.nx = sign * (x - D.bvhTarget.point.x) / d;
+      out.ny = sign * (y - D.bvhTarget.point.y) / d;
+      out.nz = sign * (z - D.bvhTarget.point.z) / d;
+    };
+    // Query one closed tooth component without building another BVH. With an
+    // indirect BVH, shapecast and raycast return the original triangle ID.
+    const closestComponent = (x, y, z, root, out) => {
+      D.bvhPoint.set(x, y, z); let best = Infinity, bestTri = -1;
+      D.bvh.shapecast({
+        boundsTraverseOrder: box => { D.boundsPoint.copy(D.bvhPoint).clamp(box.min, box.max); return D.boundsPoint.distanceToSquared(D.bvhPoint); },
+        intersectsBounds: (box, isLeaf, score) => score < best,
+        intersectsTriangle: (tri, triIndex) => {
+          if (D.componentOfTriangle[triIndex] !== root) return;
+          tri.closestPointToPoint(D.bvhPoint, D.componentPoint);
+          const dx = D.componentPoint.x - x, dy = D.componentPoint.y - y, dz = D.componentPoint.z - z, d = dx * dx + dy * dy + dz * dz;
+          if (d < best) { best = d; bestTri = triIndex; D.componentHit.copy(D.componentPoint); }
+        },
+      });
+      if (bestTri < 0) return false;
+      D.bvhTarget.point.copy(D.componentHit); writeNearest(x, y, z, Math.sqrt(best), bestTri, out); return true;
+    };
+    const nearest = (x, y, z, out) => {
+      D.bvhPoint.set(x, y, z); const hit = D.bvh.closestPointToPoint(D.bvhPoint, D.bvhTarget);
+      if (!hit) { out.signed = Infinity; out.distance = Infinity; out.inside = false; return out; }
+      // closestPointToPoint uses shapecast in this BVH version and therefore
+      // already reports the original triangle ID, unlike internal slot queries.
+      const faceIndex = hit.faceIndex;
+      writeNearest(x, y, z, hit.distance, faceIndex, out);
+      D.candidates.length = 0;
+      for (const b of D.componentList) if (x >= b.minX && x <= b.maxX && y >= b.minY && y <= b.maxY && z >= b.minZ && z <= b.maxZ) D.candidates.push(b.root);
+      const containingRoots = D.containing ??= [], query = closedComponentSignedDistance(D.bvh, D.bvhPoint, D.componentOfTriangle, D.componentBounds, {
+        hit, triangleIndex: faceIndex, target: D.bvhTarget, candidates: D.candidates, ray: D.ray, unique: D.rayUnique, counts: D.rayCounts, containing: containingRoots, normalSigned: out.signed,
+      });
+      if (!query.inside) { out.inside = false; out.signed = query.signed; pushDirection(x, y, z, out, false); return out; }
+      let containing = null, deepest = -1;
+      for (const root of containingRoots) if (closestComponent(x, y, z, root, D.componentNear) && D.componentNear.distance > deepest) { containing = root; deepest = D.componentNear.distance; }
+      if (containing === null) { out.inside = false; out.signed = hit.distance; return out; }
+      closestComponent(x, y, z, containing, out); out.inside = true; out.signed = -out.distance; out.component = containing; pushDirection(x, y, z, out, true); return out;
     };
     const evalAt = (i, point, out, offset = 0) => {
       const o = i * 3; D.source[o] = point[0]; D.source[o + 1] = point[1]; D.source[o + 2] = point[2]; D.use[0] = i;
@@ -827,12 +1048,12 @@ export class FacialAnimation {
     return {
       time: this.time, playing: this.playing, phoneme: this._currentPhone()?.phoneme || '_',
       emotion: this.emotions?.snapshot(),
-      jaw: s.jaw, tmj: { hinge: s.jaw, protrusion: s.protrusion, lateral: s.lateral },
+      jaw: s.jaw, tmj: { hinge: this.tmj?.state.hinge ?? s.tmjHinge ?? s.jaw, protrusion: this.tmj?.state.protrusion ?? s.protrusion, lateral: this.tmj?.state.lateral ?? s.lateral, hingeDegrees: this.tmj?.state.hingeDegrees || 0, protrusionMm: this.tmj?.state.protrusionMm || 0, lateralMm: this.tmj?.state.lateralMm || 0, mastication: this.tmj?.state.mastication || 0, suprahyoid: this.tmj?.state.suprahyoid || 0, primaryHinge: s.jaw },
       muscles: { masseter: s.masseter, temporalis: s.temporalis, pterygoid: s.pterygoid, digastric: s.digastric, suprahyoid: s.suprahyoid },
       lips: { round: s.round, protrude: s.protrude, press: s.press, upperRaise: s.upperRaise, lowerDrop: s.lowerDrop, labiodental: s.labiodental },
       cheeks: { compression: s.cheekCompression, puff: s.cheekPuff, stretch: s.cheekStretch },
       tongue: { tip: s.tongueTip, blade: s.tongueBlade, dorsum: s.tongueDorsum, root: s.tongueRoot, groove: s.tongueGroove, bunch: s.tongueBunch },
-      prosody: { energy: s.energy, stress: s.stress, headNod: s.headNod, browAccent: s.browAccent, blink: s.blink },
+      prosody: { energy: s.energy, stress: s.stress, anticipation: this.director?.sample(this.time).prosody.anticipation || 0, headNod: s.headNod, headShake: s.headShake, headTilt: s.headTilt, browAccent: s.browAccent, browRaise: s.browRaise, blink: s.blink },
       collision: { ...this.collision }, params: { ...this.params },
     };
   }

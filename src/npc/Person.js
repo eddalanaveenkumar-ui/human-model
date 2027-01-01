@@ -7,6 +7,7 @@ import { FootIK } from '../HumanPhysics/FootIK.js';
 import { BodyPhysics } from '../HumanPhysics/BodyPhysics.js';
 import { HairPhysics } from '../HumanPhysics/HairPhysics.js';
 import { SkinDeformation } from '../HumanPhysics/SkinDeformation.js';
+import { updateFacialUniforms } from '../human/FacialShader.js';
 
 const HZ = [0, 1 / 30, 1 / 12], A = new Frame(), B = new Frame(), TRUNK = ['spine', 'chest', 'clavL', 'clavR', 'uarmL', 'uarmR', 'farmL', 'farmR', 'handL', 'handR'], _q = Q4(), _v = V3(), _w = V3(), O = V3();
 export class Person {
@@ -51,7 +52,26 @@ export class Person {
     const bank = clamp(-this.turn * this.v * .035, -.14, .14), P = _q.setFromAxisAngle(X, this.slouch * .6 + clamp(this.lean, -.08, .1)).clone().premultiply(Q4().setFromAxisAngle(Zf, bank)); for (const n of TRUNK) rig.q[MID[n]].premultiply(P); rig.q[MID.neck].premultiply(_q.setFromAxisAngle(X, this.slouch * .5 + this.headFwd)); rig.q[MID.head].premultiply(_q.setFromAxisAngle(X, this.headFwd * .3));
     if (this.sway > .1 && g > .1) { const a = Math.sin((this.phase + .08) * 6.2832) * .045 * this.sway * g; rig.q[0].premultiply(_q.setFromAxisAngle(Zf, a)); }
     if (this.lod < 2) { let ty = 0, tp = 0; const e = this.partner ? this.partner.head : crowd.player?.eye; if (e) { const d = _v.copy(e).sub(this.head || this.pos), l = Math.hypot(d.x, d.z); if (l < (this.partner ? 3 : 4.5)) { const y = angDiff(Math.atan2(d.x, d.z), this.yaw); if (Math.abs(y) < 1.35) { ty = clamp(y * .7, -.85, .85); tp = clamp(-Math.atan2(d.y, l) * .5, -.3, .3); } } } this.look = damp(this.look, ty, 4, dt); this.lookP = damp(this.lookP || 0, tp, 4, dt); rig.q[MID.neck].premultiply(rotY(this.look * .4)); rig.q[MID.head].premultiply(rotY(this.look)); if (Math.abs(this.lookP) > .01) rig.q[MID.head].multiply(rotX(this.lookP)); }
-    if (near) { const b = (this.t - this.blinkT) / .2; if (b > 1) this.blinkT = this.t + 2.5 + this.R() * 3.5; const c = b > 0 && b < 1 ? (b < .4 ? ss(0, .4, b) : 1 - ss(.4, 1, b)) : 0, talk = this.partner && Math.sin(this.t * .7 + this.phase) > 0 ? Math.max(0, Math.sin(this.t * 11) * Math.sin(this.t * 3.1)) * .35 : 0; rig.setFace({ LeftUpperLidClosed: c, RightUpperLidClosed: c, JawDrop: talk }); if (this.t > (this.dartT || 0)) { this.dartT = this.t + .6 + this.R() * 2; this.dy = (this.R() - .5) * .16; this.dp = (this.R() - .5) * .07; } this.ey = damp(this.ey || 0, this.dy, 30, dt); this.ep = damp(this.ep || 0, this.dp, 30, dt); for (const s of ['.L', '.R']) rig.faceQ.set(rig.bi['eye' + s], rotY(this.ey).multiply(rotX(-this.ep))); }
+    if (this.lod < 2) {
+      const b = (this.t - this.blinkT) / .2; if (b > 1) this.blinkT = this.t + 2.5 + this.R() * 3.5;
+      const c = b > 0 && b < 1 ? (b < .4 ? ss(0, .4, b) : 1 - ss(.4, 1, b)) : 0, talk = this.partner && Math.sin(this.t * .7 + this.phase) > 0 ? Math.max(0, Math.sin(this.t * 11) * Math.sin(this.t * 3.1)) * .35 : 0;
+      // Full and lite baked materials share this per-person uniform set. LOD 2
+      // drops the oral meshes and does not evaluate this lightweight facial state.
+      const fs = this.faceState ??= { asymL: 1, asymR: 1 };
+      fs.jaw = talk; fs.wide = ss(.35, 1.05, talk); fs.protrusion = fs.lateral = 0; fs.blink = c; fs.energy = talk * .25; fs.activity = talk > 0 ? 1 : 0;
+      if (this.b.mats.facialU) updateFacialUniforms(this.b.mats.facialU, fs, { collisionClearance: .0012 });
+      // Oral meshes exist at both near and middle LODs, so refresh their rigid
+      // jaw/eyelid controls at both levels. Eye darting remains a near-only detail.
+      rig.setFace({ LeftUpperLidClosed: c, RightUpperLidClosed: c, JawDrop: talk });
+      if (near) {
+        if (this.t > (this.dartT || 0)) { this.dartT = this.t + .6 + this.R() * 2; this.dy = (this.R() - .5) * .16; this.dp = (this.R() - .5) * .07; }
+        this.ey = damp(this.ey || 0, this.dy, 30, dt); this.ep = damp(this.ep || 0, this.dp, 30, dt);
+        for (const s of ['.L', '.R']) rig.faceQ.set(rig.bi['eye' + s], rotY(this.ey).multiply(rotX(-this.ep)));
+      }
+    } else {
+      // Do not leave a previous near-LOD jaw/eye correction on a far skeleton.
+      rig.setFace({});
+    }
     rig.compute(); let lo = 9; for (const s of ['L', 'R']) { const y = _v.set(0, -rig.ankleH, .03).applyQuaternion(rig.q[MID['foot' + s]]).add(rig.wp[rig.bi['foot.' + s]]).y; lo = Math.min(lo, y); } const e = lo - this.pos.y; if (e < 0 || run < .5) { rig.pelvisPos.y -= Math.min(e, .05); rig.compute(); }
     if (near) { const sp = this.stance ??= { L: 1, R: 1 }; sp.L = F.foot[0]; sp.R = F.foot[1]; if (this.hit < 1.15) sp.L = sp.R = 1; this.feet.solve(sp, this.pos.y, dt); this._angles(); this.skin.joints(this.p, rig); rig.compute(); this.soft.update(dt); if (this.hair) { if (!this.hairOn) { this.hair.reset(); this.hairOn = true; } this.hair.update(dt, crowd.wind, 0); } }
     else { this.hairOn = false; if (this.b.hair) this._rigidHair(); }

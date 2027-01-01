@@ -25,11 +25,16 @@ export async function bake(F, hair, s, ret) {
   const group = new THREE.Group(), lods = [[], [], []], outfit = s.outfit + '|' + s.shoes, full = makeMaterials(), U = full.skinU; group.matrixAutoUpdate = false;
   // copy the look: uniforms are plain values, textures are shared
   const cp = (d, o) => { for (const k in o) { if (k === 'facialU') continue; const v = o[k].value; if (d[k]) d[k].value = v?.isTexture ? v : v?.clone ? v.clone() : v; } }; for (const k of ['uFlexL', 'uFlexR']) void k; cp(U, F.mats.skinU); for (const k in full.flex) U[k] = full.flex[k]; cp(full.hairU, F.mats.hairU); for (const k in full.flex) full.hairU[k] = full.flex[k]; full.eyeU.uIris.value.copy(F.mats.eyeU.uIris.value);
+  // Each baked person gets an independent copy of the source facial uniforms.
+  // makeMaterials(full, true) reuses full.flex, so full and lite LODs then share
+  // this set without sharing mutable state with the studio character or other NPCs.
+  const sourceFacial = F.mats.facialU || F.mats.skinU.facialU;
+  if (sourceFacial) cp(full.facialU, sourceFacial);
   const lite = makeMaterials(full, true), nB = F.bones.length, skeleton = new THREE.Skeleton(F.bones.slice(), F.bones.map(() => ID)); skeleton.boneMatrices = new Float32Array(nB * 16); skeleton.computeBoneTexture(); skeleton.update = () => {}; 
   const mesh = (g, m, L, o = {}) => { const x = new THREE.SkinnedMesh(g, m); x.bindMode = 'detached'; x.bind(skeleton, ID); x.frustumCulled = false; x.matrixAutoUpdate = false; x.castShadow = !!o.cast; x.receiveShadow = L < 2; x.renderOrder = o.order || 0; x.visible = false; group.add(x); lods[L].push(x); return x; };
   for (const p of F.parts.values()) { if (p.slot === 'hair') { const at = p.geo.attributes, cut = L => { const g = new THREE.BufferGeometry(); for (const k in at) g.setAttribute(k, own[k] ??= attr(at[k].array.slice(), at[k].itemSize)); g.setIndex(L ? attr(p.tris.slice(0, p.ends[L]), 1) : attr(p.tris.slice(), 1)); return g; }, own = {}; for (let L = 0; L < 3; L++) mesh(cut(L), full.hair, L, { cast: L < 2 }); const thin = cut(0); thin.setIndex(attr(p.thin.slice(), 1)); mesh(thin, full.hairThin, 0, { order: 5 }); continue; }
     if (p.strands) { mesh(p.geo.clone(), full.strand, 0); continue; }
-    if (p.name === 'tongue') continue; const T = p.topo, name = p.name, big = T.subdiv, isBody = name === 'body', slot = p.slot || name;
+    const T = p.topo, name = p.name, big = T.subdiv, isBody = name === 'body', slot = p.slot || name;
     const st = once(statics, name, () => { const g = p.geo.attributes, o = {}; for (const k of ['uv', 'skinIndex', 'skinWeight', 'aRest', 'aMus', 'aZone', 'aSex', 'aFaceRigid']) if (g[k]) o[k] = attr(g[k].array.slice(), g[k].itemSize); return o; });
     const g0 = new THREE.BufferGeometry(); for (const k in st) g0.setAttribute(k, st[k]); g0.setAttribute('position', attr(p.geo.attributes.position.array.slice(), 3)); g0.setAttribute('normal', attr(p.geo.attributes.normal.array.slice(), 3)); if (isBody) g0.setAttribute('aCav', attr(p.geo.attributes.aCav.array.slice(), 2)); g0.setIndex(once(statics, 'i0' + name + outfit, () => attr(p.geo.index.array.slice(), 1)));
     let g1 = g0, Tl = T; if (big) { const src = isBody ? { quads: F.core.quads, quadsUV: F.core.quadsUV, uv: F.core.uv } : name === 'skirt' ? null : await loadPack('w_' + name); Tl = once(topoLow, name, () => src ? new Topology(src.quads, src.quadsUV, src.uv, false) : lowSkirt(T));
@@ -40,7 +45,16 @@ export async function bake(F, hair, s, ret) {
     if (isBody) { full.skin.map = lite.skin.map = F.mats.skin.map; mesh(g0, full.skin, 0, { cast: 1 }); mesh(g1, lite.skin, 1, { cast: 1 }); mesh(far(), lite.skin, 2); }
     else if (slot === 'cloth' || slot === 'shoes') { const src = p.mesh.material, key = slot + (src.normalMap ? 'n' : ''), a = full.cloth({ key }); cp(a.userData.U, src.userData.U); Object.assign(a.userData.U, full.flex, full.bend); a.map = src.map; a.normalMap = src.normalMap; a.color.copy(src.color); a.envMapIntensity = .8; const b = lite.cloth({ key: slot, from: a.userData.U }); b.map = src.map; b.color.copy(src.color); b.envMapIntensity = .8; mesh(g0, a, 0, { cast: 1 }); mesh(g1, b, 1, { cast: 1 }); mesh(far(), b, 2); }
     else if (name === 'eyes') { full.eye.map = F.mats.eye.map; full.cornea.map = F.mats.cornea.map; mesh(g0, full.eye, 0); mesh(g0, full.cornea, 0, { order: 3 }); mesh(g0, full.eye, 1); mesh(far(), full.eye, 2); }
-    else if (name === 'teeth') { full.gum.map = F.mats.gum.map; mesh(g0, full.gum, 0); }
+    else if (name === 'teeth') {
+      // Rigid oral parts remain available at the near and middle LODs. The far
+      // LOD intentionally drops them with other small facial detail.
+      full.gum.map = lite.gum.map = F.mats.gum.map;
+      mesh(g0, full.gum, 0); mesh(g1, lite.gum, 1);
+    }
+    else if (name === 'tongue') {
+      full.tongue.map = lite.tongue.map = F.mats.tongue.map;
+      mesh(g0, full.tongue, 0); mesh(g1, lite.tongue, 1);
+    }
     else { const m = full.card(); m.map = p.mesh.material.map; m.color.copy(p.mesh.material.color); mesh(g0, m, 0, { order: order[slot] }); if (slot === 'brows') { const far = full.card(); far.map = m.map; far.color.copy(m.color); m.opacity = .45; mesh(g0, far, 1, { order: 4 }); } } }
   const tris = lods.map(l => l.reduce((n, m) => n + m.geometry.index.count / 3, 0));
   return { group, lods, tris, skeleton, mats: full, model: { boneIndex: F.boneIndex, bones: F.bones, parent: F.parent, heads: F.heads.map(h => h.clone()), tails: F.tails.map(h => h.clone()), core: F.core, group, mats: full }, heightM: F.heightM, s, splay: ret, hair: hair.chains.length ? { c: hair.c.clone(), kind: hair.kind, chains: hair.chains.map(c => ({ ...c, rest: c.rest.map(r => r.clone()), x: c.rest.map(() => V3()), o: c.rest.map(() => V3()) })) } : null };

@@ -3,6 +3,8 @@
 import * as THREE from 'three';
 import { V3, Q4, clamp, rotX, rotY, rotZ, X, Y, Z, DEG } from '../core/math.js';
 import { canCorrectFacialBone, canDriveFacialBone } from './FacialAnatomy.js';
+import { distributeCervical, shoulderRhythmChannels } from './Biomechanics.js';
+import { TMJ_GLIDE_SCALE, TMJ_LIMITS } from './TMJ.js';
 
 export const MAJOR = ['pelvis', 'spine', 'chest', 'neck', 'head', 'clavL', 'clavR', 'uarmL', 'uarmR', 'farmL', 'farmR', 'handL', 'handR', 'thighL', 'thighR', 'shinL', 'shinR', 'footL', 'footR', 'toeL', 'toeR'];
 const MID = Object.fromEntries(MAJOR.map((n, i) => [n, i])); export { MID };
@@ -38,9 +40,12 @@ export function handModel(m, bi, S) {
 const _fd = Q4(), _fv = V3(), _fh = V3();
 /** rest-space rotation (relative to the hand) of segment k of finger f (1 = thumb) for a curl value 0..1.15 */
 function fingerDelta(h, f, k, curl) {
-  const u = clamp(curl / 1.15); if (f === 1) return _fd.identity().slerp(h.thumb[k], u * u * .35 + u * .65);
-  const g = h.fingers[f - 2], dir = _fv.copy(g.open).lerp(g.closed, clamp(u * 1.5)).normalize(); _fh.crossVectors(dir, h.palm);
-  let a = 0; for (let j = 0; j <= k; j++) a += g.flex[j] * u * (j ? 1 : 1 - .06 * (1 - u));
+  // A scalar keeps the original mocap/IK behaviour. An array supplies the
+  // anatomical MCP/PIP/DIP (or thumb CMC/MCP/IP) cascade independently.
+  const values = Array.isArray(curl) ? curl.map(v => clamp(v / 1.15)) : [clamp(curl / 1.15), clamp(curl / 1.15), clamp(curl / 1.15)];
+  if (f === 1) { const u = values[Math.min(k, values.length - 1)] ?? values[0] ?? 0; return _fd.identity().slerp(h.thumb[k], u * u * .35 + u * .65); }
+  const g = h.fingers[f - 2], u = values[0] ?? 0, dir = _fv.copy(g.open).lerp(g.closed, clamp(u * 1.5)).normalize(); _fh.crossVectors(dir, h.palm);
+  let a = 0; for (let j = 0; j <= k; j++) a += g.flex[j] * (values[j] ?? u) * (j ? 1 : 1 - .06 * (1 - u));
   dir.multiplyScalar(Math.cos(a)).addScaledVector(h.palm, Math.sin(a)); return _fd.copy(g.fr(dir, _fh)).multiply(g.inv[k]);
 }
 
@@ -49,7 +54,11 @@ export class Rig {
     this.m = model; const bi = model.boneIndex, n = model.bones.length; this.n = n; this.bi = bi;
     this.wq = Array.from({ length: n }, () => Q4()); this.wp = Array.from({ length: n }, () => V3());
     this.q = MAJOR.map(() => Q4()); this.pelvisPos = V3(0, 1, 0); this.N = {}; this.face = {}; this.faceQ = new Map(); this.faceT = new Map(); this.posture = {}; this.softOff = { belly: V3(), 'glute.L': V3(), 'glute.R': V3(), 'breast.L': V3(), 'breast.R': V3() };
-    this.corr = { 'glute.L': V3(), 'glute.R': V3() }; this.dir = {}; this.len = {}; this.rebind();
+    this.corr = { 'glute.L': V3(), 'glute.R': V3() }; this.dir = {}; this.len = {};
+    // Anatomical redistribution is opt-in. Existing mocap, IK and procedural
+    // poses keep their original FK unless the main controller enables a layer.
+    this.scapulohumeral = false; this.cervicalDistribution = false; this._digital = null;
+    this.rebind();
   }
   h(n) { return this.m.heads[this.bi[n]]; }
   /** recompute lengths and neutral frames after a shape change */
@@ -73,16 +82,29 @@ export class Rig {
     const q = this.q, set = (i, parent, ...r) => { q[i].copy(parent); for (const x of r) q[i].multiply(x); }; const R = (P, Yw, Rl) => _q.setFromEuler(_e.set(P, Yw, Rl, 'YXZ')).clone();
     q[0].copy(rootQ).multiply(R(p.pP, p.pY, p.pR)); this.pelvisPos.set(p.px, this.standY + p.py, p.pz).applyQuaternion(rootQ).add(rootPos);
     set(1, q[0], R(p.spP, p.spY, p.spR)); set(2, q[1], R(p.chP, p.chY, p.chR));
-    set(3, q[2], R(p.nkP, p.nkY, p.nkR)); set(4, q[3], R(p.hdP, p.hdY, p.hdR));
+    // Distribute the neck request over the existing neck/head FK chain. The
+    // calculation is from the unmodified pose, so repeated frames cannot accumulate.
+    const cervical = this.cervicalDistribution === true ? distributeCervical(p) : null;
+    if (cervical) {
+      // Redistribute the neck request at the first FK node while preserving the
+      // originally requested head world orientation. This is opt-in and does
+      // not accumulate corrections on subsequent compute() calls.
+      q[3].copy(q[2]).multiply(R(cervical.lower.pitch, cervical.lower.yaw, cervical.lower.roll));
+      q[4].copy(q[2]).multiply(R(p.nkP, p.nkY, p.nkR)).multiply(R(p.hdP, p.hdY, p.hdR));
+    } else { set(3, q[2], R(p.nkP, p.nkY, p.nkR)); set(4, q[3], R(p.hdP, p.hdY, p.hdR)); }
     for (const s of ['L', 'R']) { const k = s === 'L' ? 1 : -1, o = s === 'L' ? 0 : 1;
-      set(5 + o, q[2], rotZ(k * p['clavUp' + s]), rotY(-k * p['clavFwd' + s]));
-      const S = Q4().copy(q[2]).multiply(rotY(k * p['shR' + s])).multiply(rotZ(k * p['shA' + s])).multiply(rotX(-p['shF' + s])).multiply(rotY(-k * p['shT' + s])); q[7 + o].copy(S).multiply(this.N['ua' + s]);
+      const rhythm = this.scapulohumeral === true ? shoulderRhythmChannels(p, s) : null, clavUp = (p['clavUp' + s] || 0) + (rhythm?.clavicleElevation || 0), clavFwd = (p['clavFwd' + s] || 0) + (rhythm?.claviclePosterior || 0);
+      set(5 + o, q[2], rotZ(k * clavUp), rotY(-k * clavFwd));
+      const shF = rhythm?.flexion ?? p['shF' + s], shA = rhythm?.abduction ?? p['shA' + s];
+      // With the layer off this is exactly the legacy q[2] parent. With the
+      // layer on, the clavicle/scapular proxy participates in the shoulder FK.
+      const S = Q4().copy(rhythm ? q[5 + o] : q[2]).multiply(rotY(k * p['shR' + s])).multiply(rotZ(k * shA)).multiply(rotX(-shF)).multiply(rotY(-k * p['shT' + s])); q[7 + o].copy(S).multiply(this.N['ua' + s]);
       S.multiply(rotX(-p['elF' + s])); q[9 + o].copy(S).multiply(this.N['fa' + s]);
       S.multiply(rotY(-k * p['pron' + s])).multiply(rotX(-p['wrF' + s])).multiply(rotZ(k * p['wrA' + s])); q[11 + o].copy(S).multiply(this.N['hand' + s]);
       const H = Q4().copy(q[0]).multiply(rotY(k * p['hipR' + s])).multiply(rotZ(k * p['hipA' + s])).multiply(rotX(-p['hipF' + s])); q[13 + o].copy(H).multiply(this.N['th' + s]);
       H.multiply(rotX(p['knF' + s])); q[15 + o].copy(H).multiply(this.N['sh' + s]);
       H.multiply(rotX(-p['anF' + s])).multiply(rotZ(k * p['anR' + s])); q[17 + o].copy(H); q[19 + o].copy(H).multiply(rotX(-p['toF' + s])); }
-    this.curl = { L: [p.curlL, p.thumbL], R: [p.curlR, p.thumbR] };
+    this.curl = { L: [p.curlL, p.thumbL], R: [p.curlR, p.thumbR], ...(this._digital && !this.anatomyPriority ? { f: this._digital } : {}) };
   }
   jointWorld(n, out = V3()) { return out.copy(this.wp[this.bi[n]]); }
   /** full forward kinematics into this.wq / this.wp */
@@ -124,7 +146,7 @@ export class Rig {
       on('clavicle' + S, sl(5 + o, 5 + o, 1)); on('shoulder01' + S, (x, p) => { split(x, p, q[7 + o], this.dir['ua' + s], .25); x.slerpQuaternions(p, x.clone(), .3); }); on('upperarm01' + S, (x, p) => split(x, q[5 + o], q[7 + o], this.dir['ua' + s], .5)); on('upperarm02' + S, sl(7 + o, 7 + o, 1));
       on('lowerarm01' + S, sl(9 + o, 9 + o, 1)); on('lowerarm02' + S, x => { _q2.copy(q[11 + o]); twist(x, q[9 + o], _q2, this.dir['fa' + s], .55); }); on('wrist' + S, sl(11 + o, 11 + o, 1));
       on('upperleg01' + S, (x, p) => split(x, q[0], q[13 + o], this.dir['th' + s], .5)); on('upperleg02' + S, sl(13 + o, 13 + o, 1)); on('lowerleg01' + S, sl(15 + o, 15 + o, 1)); on('lowerleg02' + S, sl(15 + o, 15 + o, 1)); on('foot' + S, sl(17 + o, 17 + o, 1)); for (let t = 1; t <= 5; t++) on(`toe${t}-1` + S, sl(19 + o, 19 + o, 1));
-      for (let f = 1; f <= 5; f++) for (let k = 1; k <= 3; k++) on(`finger${f}-${k}${S}`, x => { if (this.fastHands) { x.copy(this.wq[bi['wrist' + S]]).multiply((this._fd ??= {})[S + f + k] ??= fingerDelta(this.fingers[S], f, k - 1, f === 1 ? .3 : .38).clone()); return; } const c = this.curl?.[s] || [.3, .3], each = this.curl?.f; x.copy(this.wq[bi['wrist' + S]]).multiply(fingerDelta(this.fingers[S], f, k - 1, each ? each[(s === 'L' ? 0 : 5) + f - 1] * 1.15 : c[f === 1 ? 1 : 0])); });
+      for (let f = 1; f <= 5; f++) for (let k = 1; k <= 3; k++) on(`finger${f}-${k}${S}`, x => { if (this.fastHands) { x.copy(this.wq[bi['wrist' + S]]).multiply((this._fd ??= {})[S + f + k] ??= fingerDelta(this.fingers[S], f, k - 1, f === 1 ? .3 : .38).clone()); return; } const c = this.curl?.[s] || [.3, .3], each = this.curl?.f, value = each ? each[(s === 'L' ? 0 : 5) + f - 1] : c[f === 1 ? 1 : 0], delta = each ? (Array.isArray(value) ? value : value * 1.15) : value; x.copy(this.wq[bi['wrist' + S]]).multiply(fingerDelta(this.fingers[S], f, k - 1, delta)); });
     } return M;
   }
   /** write the result into the three.js skeleton */
@@ -133,6 +155,18 @@ export class Rig {
       b.quaternion.copy(wq[p]).invert(); b.position.subVectors(wp[i], wp[p]).applyQuaternion(b.quaternion); b.quaternion.multiply(wq[i]); }
     m.group.updateMatrixWorld(true);
   }
+  /** Set ten digit cascades (five per hand). Each entry may be a legacy scalar
+   * or [MCP/CMC, PIP/MCP, DIP/IP] normalized flexion values. */
+  setDigitalCurls(values) {
+    if (!Array.isArray(values)) { this.clearDigitalCurls(); return null; }
+    // Accept ten cascades, ten scalars, or a flat thirty-value joint array.
+    const source = values.length === 30 && typeof values[0] === 'number' ? Array.from({ length: 10 }, (_, i) => values.slice(i * 3, i * 3 + 3)) : values.slice(0, 10);
+    this._digital = source.map(v => Array.isArray(v) ? [0, 1, 2].map(j => clamp(Number.isFinite(+v[j]) ? +v[j] : 0, 0, 1.15)) : [clamp(Number.isFinite(+v) ? +v : 0, 0, 1.15), clamp(Number.isFinite(+v) ? +v : 0, 0, 1.15), clamp(Number.isFinite(+v) ? +v : 0, 0, 1.15)]);
+    while (this._digital.length < 10) this._digital.push([0, 0, 0]);
+    return this._digital;
+  }
+  clearDigitalCurls() { this._digital = null; if (this.curl) delete this.curl.f; return this; }
+
   /** Facial pose units: soft-tissue helper chains and the authored jaw-bearing
    * units are allowed. The cranium and all body joints remain outside the facial
    * control whitelist; the mandible stays a single rigid TMJ bone. */
@@ -162,12 +196,25 @@ export class Rig {
     const i = this.bi[name]; if (i === undefined) return;
     let t = this.faceT.get(i); if (!t) this.faceT.set(i, t = V3()); t.copy(v);
   }
-  /** Small, bounded protrusion/lateral glide layered on the authored hinge.
-   * The hinge itself comes from the single jaw bone's symmetric pose quaternion. */
-  applyTmj({ protrusion = 0, lateral = 0 } = {}) {
-    const p = clamp(protrusion, 0, 1), l = clamp(lateral, -.3, .3);
-    this.addFaceRotation('jaw', rotY(l * .018));
-    this.setFaceTranslation('jaw', V3(l * .0006, -p * .0002, p * .0018));
+  /** Small, bounded compound TMJ motion layered on the authored hinge. `hinge`
+   * is an optional additional normalized opening; the normal speech path leaves
+   * it at zero because JawDrop already owns the primary hinge. All glide values
+   * are bounded before they reach the rigid mandible/lower-arch child chain. */
+  applyTmj({ protrusion = 0, lateral = 0, hinge = 0, protrusionMm = null, lateralMm = null, mastication = 0, suprahyoid = 0 } = {}) {
+    const p = clamp(Number.isFinite(protrusion) ? protrusion : 0, 0, 1), l = clamp(Number.isFinite(lateral) ? lateral : 0, -.3, .3);
+    const h = clamp(Number.isFinite(hinge) ? hinge : 0, 0, 1.15);
+    // Physical millimetres are accepted explicitly so external TMJ controllers
+    // cannot accidentally mix metres and normalized shader channels. With no
+    // physical override this is the original normalized rig calibration.
+    const pMm = Number.isFinite(protrusionMm) ? clamp(protrusionMm, ...TMJ_LIMITS.protrusionMm) : p * TMJ_GLIDE_SCALE.protrusionMm;
+    const lMm = Number.isFinite(lateralMm) ? clamp(lateralMm, ...TMJ_LIMITS.lateralMm) : l * TMJ_GLIDE_SCALE.lateralMmPerUnit;
+    const pn = pMm / TMJ_GLIDE_SCALE.protrusionMm, ln = lMm / TMJ_GLIDE_SCALE.lateralMmPerUnit;
+    if (h > 0) this.addFaceRotation('jaw', rotX(h * .12));
+    this.addFaceRotation('jaw', rotY(ln * .018));
+    this.setFaceTranslation('jaw', V3(lMm / 1000, -pn * .0002, pMm / 1000));
+    // Muscle activation is a shader/state channel, not an extra mandible
+    // translation; keeping it here avoids double-counting mastication.
+    void mastication; void suprahyoid;
   }
   /** Store emotional posture offsets for the next setFromPose() FK evaluation. */
   setPosture(p = {}) {
