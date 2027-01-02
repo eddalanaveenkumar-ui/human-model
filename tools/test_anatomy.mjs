@@ -4,9 +4,11 @@ import {
   distributeCervical, digitalJointCascade, labanFromEmotion, scapulohumeral, softStopStep, VORController,
 } from '../src/human/Biomechanics.js';
 import { SpeechDirector } from '../src/human/CoSpeech.js';
+import { CoSpeechBody, sampleCoSpeechBody, applyCoSpeechBody } from '../src/human/CoSpeechBody.js';
+import { Q4 } from '../src/core/math.js';
 import { TMJController, TMJ_LIMITS } from '../src/human/TMJ.js';
 import { FacialAnimation } from '../src/human/FacialAnimation.js';
-import { Rig } from '../src/human/Rig.js';
+import { Rig, MID } from '../src/human/Rig.js';
 
 const close = (a, b, eps = 1e-8) => assert(Math.abs(a - b) <= eps, `${a} != ${b}`);
 const finite = value => assert(Number.isFinite(value), `not finite: ${value}`);
@@ -123,4 +125,34 @@ generatedRate.setText('hello', { rate: 2 });
 assert.equal(generatedRate.director.rate, 2);
 generatedRate.update(.1, true); close(generatedRate.time, .2);
 
-console.log('Anatomy/co-speech tests passed:', { rom: 'ok', priority: 'ok', speech: 'ok', prosody: 'ok', tmj: 'ok' });
+// Co-speech body motion is bounded, gesture-aware, and subordinate to hand IK.
+{
+  const raw = { time: .2, prosody: { activity: 1, energy: .8, stress: .6 }, beatPulse: .4,
+    active: [{ at: 0, duration: .5, direction: 1, lift: .8 }], upcoming: [] };
+  const sampled = sampleCoSpeechBody(raw, .2, { seed: 2 });
+  assert(sampled.liftR > .5 && sampled.liftL < sampled.liftR, 'explicit gesture did not select its side');
+  const gap = sampleCoSpeechBody({ time: .2, prosody: { activity: 0, energy: 0, stress: 0 },
+    active: [{ at: 0, duration: .5, direction: 1, lift: .8 }], upcoming: [] }, .2, { seed: 2 });
+  assert(gap.activity > .5, 'explicit gesture disappeared during a prosody gap');
+  for (const k of Object.keys(sampled)) finite(sampled[k]);
+  const body = new CoSpeechBody({ seed: 2 });
+  for (let i = 0; i < 20; i++) body.update(1 / 60, raw, true);
+  assert(body.state.activity > .5 && body.state.liftR > .1, 'speech did not produce body motion');
+  const active = body.state.activity; body.update(1 / 60, null, false); assert(body.state.activity < active, 'body motion did not relax after speech');
+  const makeRig = () => ({ q: Array.from({ length: 21 }, () => Q4()) });
+  const posed = makeRig(), before = posed.q.map(q => q.clone());
+  applyCoSpeechBody(posed, { activity: 1, liftL: 1, liftR: 0, twist: .5, nod: .5, sway: .2 });
+  assert(!posed.q[MID.chest].equals(before[MID.chest]), 'chest did not receive co-speech motion');
+  assert(!posed.q[MID.uarmL].equals(before[MID.uarmL]), 'arm did not receive co-speech motion');
+  for (const i of [0, 13, 14, 15, 16, 17, 18, 19, 20]) assert(posed.q[i].equals(before[i]), 'body layer touched a leg/root joint');
+  const priority = makeRig(), priorityBefore = priority.q.map(q => q.clone());
+  applyCoSpeechBody(priority, { activity: 1, liftL: 1, liftR: 1, twist: .5 }, { ik: true });
+  assert(priority.q[MID.uarmL].equals(priorityBefore[MID.uarmL]) && priority.q[MID.farmR].equals(priorityBefore[MID.farmR]), 'hand IK lost arm priority');
+  assert(!priority.q[MID.chest].equals(priorityBefore[MID.chest]), 'hand IK should not disable torso/head co-speech');
+  const clip = makeRig(), clipBefore = clip.q.map(q => q.clone());
+  applyCoSpeechBody(clip, { activity: 1, liftL: 1, liftR: 1, twist: .5 }, { motion: true, armPriority: true });
+  assert(clip.q[MID.uarmL].equals(clipBefore[MID.uarmL]) && clip.q[MID.farmR].equals(clipBefore[MID.farmR]), 'action/locomotion priority lost arm control');
+  assert(!clip.q[MID.chest].equals(clipBefore[MID.chest]), 'arm priority should not disable the bounded torso accent');
+}
+
+console.log('Anatomy/co-speech tests passed:', { rom: 'ok', priority: 'ok', speech: 'ok', prosody: 'ok', tmj: 'ok', body: 'ok' });
