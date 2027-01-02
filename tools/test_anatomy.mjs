@@ -139,12 +139,41 @@ generatedRate.update(.1, true); close(generatedRate.time, .2);
   for (let i = 0; i < 20; i++) body.update(1 / 60, raw, true);
   assert(body.state.activity > .5 && body.state.liftR > .1, 'speech did not produce body motion');
   const active = body.state.activity; body.update(1 / 60, null, false); assert(body.state.activity < active, 'body motion did not relax after speech');
+
+  // Automatic gestures start at rest, alternate one dominant hand per phrase,
+  // and meet again at zero amplitude instead of switching sides mid-stroke.
+  const phraseRaw = { time: 0, playing: true, prosody: { activity: 1, energy: .5, stress: .5 } };
+  const rest = sampleCoSpeechBody(phraseRaw, 0, { seed: 0, gestureTime: 0 });
+  assert(rest.liftL < .001 && rest.liftR < .001, 'automatic gesture did not start at rest');
+  const left = sampleCoSpeechBody(phraseRaw, 0, { seed: 0, gestureTime: 1.4 });
+  const right = sampleCoSpeechBody(phraseRaw, 0, { seed: 0, gestureTime: 4.2 });
+  assert(left.liftL > .4 && left.liftR < .1, 'first phrase did not favour one hand');
+  assert(right.liftR > .4 && right.liftL < .1, 'next phrase did not alternate hands');
+  const paused = new CoSpeechBody({ seed: 2 });
+  paused.update(1 / 60, phraseRaw, true); paused.update(1 / 60, null, false); paused.update(1 / 60, phraseRaw, true);
+  assert(paused.state.liftL < .01 && paused.state.liftR < .01, 'paused speech resumed mid-stroke');
+
+  // Upcoming and active representations of the same cue have the same envelope
+  // at the hand-off, including the preparation and retraction intervals.
+  const cue = { at: 1, duration: .4, direction: 1, lift: .8 };
+  const beforeCue = sampleCoSpeechBody({ time: 1 - 1e-6, prosody: { activity: 0 }, active: [], upcoming: [cue] }, 1 - 1e-6, { seed: 1, lookahead: .08 });
+  const atCue = sampleCoSpeechBody({ time: 1, prosody: { activity: 0 }, active: [cue], upcoming: [] }, 1, { seed: 1, lookahead: .08 });
+  assert(Math.abs(beforeCue.liftR - atCue.liftR) < .001, 'cue jumped between upcoming and active sampling');
+
   const makeRig = () => ({ q: Array.from({ length: 21 }, () => Q4()) });
   const posed = makeRig(), before = posed.q.map(q => q.clone());
   applyCoSpeechBody(posed, { activity: 1, liftL: 1, liftR: 0, twist: .5, nod: .5, sway: .2 });
   assert(!posed.q[MID.chest].equals(before[MID.chest]), 'chest did not receive co-speech motion');
   assert(!posed.q[MID.uarmL].equals(before[MID.uarmL]), 'arm did not receive co-speech motion');
   for (const i of [0, 13, 14, 15, 16, 17, 18, 19, 20]) assert(posed.q[i].equals(before[i]), 'body layer touched a leg/root joint');
+  for (const s of ['L', 'R']) {
+    const chain = makeRig(), farm = MID['farm' + s], hand = MID['hand' + s];
+    chain.q[farm].set(.1, .2, .3, .9).normalize(); chain.q[hand].set(-.2, .1, .4, .8).normalize();
+    const relative = chain.q[farm].clone().invert().multiply(chain.q[hand]);
+    applyCoSpeechBody(chain, { activity: .5, liftL: .8, liftR: .8 });
+    const after = chain.q[farm].clone().invert().multiply(chain.q[hand]);
+    assert(relative.angleTo(after) < 1e-6, 'hand acquired an independent wrist rotation');
+  }
   const priority = makeRig(), priorityBefore = priority.q.map(q => q.clone());
   applyCoSpeechBody(priority, { activity: 1, liftL: 1, liftR: 1, twist: .5 }, { ik: true });
   assert(priority.q[MID.uarmL].equals(priorityBefore[MID.uarmL]) && priority.q[MID.farmR].equals(priorityBefore[MID.farmR]), 'hand IK lost arm priority');
