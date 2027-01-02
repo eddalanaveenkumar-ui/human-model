@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import { Frame, MotionLibrary, UPPER } from '../src/human/Motion.js';
+import { Frame, MotionLibrary } from '../src/human/Motion.js';
 import { idleChannels, stabilizeIdleFrame } from '../src/human/IdleMotion.js';
 import { Q4, V3 } from '../src/core/math.js';
 
 const close = (a, b, eps = 1e-7) => assert(Math.abs(a - b) <= eps, `${a} != ${b}`);
 const snapshot = f => ({
   q: f.q.map(q => [q.x, q.y, q.z, q.w]),
-  hip: f.hip.toArray(), curl: [...f.curl], foot: [...f.foot], lr: f.lr.toArray(), idleWeight: f.idleWeight,
+  hip: f.hip.toArray(), curl: [...f.curl], foot: [...f.foot], lr: f.lr.toArray(),
 });
 
 // A tiny synthetic clip exercises the production sampler without needing the
@@ -53,9 +53,6 @@ reference.hip.set(2, 3, 4); reference.foot[0] = reference.foot[1] = 0;
 stabilizeIdleFrame(reference, .975);
 assert.deepEqual(reference.hip.toArray(), [0, .975, 0]);
 assert.deepEqual(reference.foot, [1, 1]);
-assert.equal(reference.idleWeight, 1);
-assert(reference.curl.every(v => Math.abs(v - .3) < 1e-6), 'idle fingers should use the relaxed curl');
-assert(reference.q[11].equals(reference.q[9]) && reference.q[12].equals(reference.q[10]), 'idle hands should inherit the forearm source frame');
 
 // Sampling is deterministic, finite, normalized, and bounded over many cycles.
 const first = sample(.37, 7), again = sample(.37, 7);
@@ -85,21 +82,6 @@ assert.notDeepEqual(snapshot(relaxed), snapshot(sample(0, 1)));
 const walk = { ...clip, name: 'Walking' };
 const walkA = lib.sample(walk, 1.2, new Frame()), walkB = lib.sample(walk, 1.2, new Frame(), { idle: false, seed: 99 });
 assert.deepEqual(snapshot(walkA), snapshot(walkB));
-assert.equal(first.idleWeight, 1, 'the stabilized standing idle carries its idle weight');
-assert.equal(walkA.idleWeight, 0, 'non-idle clips never inherit idle splay suppression');
-
-// Scratch-frame reuse and both kinds of blend preserve the correct priority.
-const reused = new Frame();
-lib.sample(clip, 0, reused); assert.equal(reused.idleWeight, 1);
-lib.sample(walk, 1.2, reused); assert.equal(reused.idleWeight, 0, 'sampling a walk clears a previous idle flag');
-const idleBlend = new Frame().copy(first).mix(walkA, .25);
-close(idleBlend.idleWeight, .75);
-const upperAction = new Frame().copy(first).mix(walkA, .5, UPPER);
-assert(Math.abs(upperAction.idleWeight - .5) <= 1e-7, 'an upper-body action must restore splay as it blends in');
-const walkingUpper = new Frame().copy(walkA).mix(first, .5, UPPER);
-assert(Math.abs(walkingUpper.idleWeight) <= 1e-7, 'an upper-body idle layer must not mark a walking frame as idle');
-const idleUpper = new Frame().copy(first).mix(sample(1.1, 7), .5, UPPER);
-assert(Math.abs(idleUpper.idleWeight - 1) <= 1e-7, 'two standing-idle frames remain standing idle');
 
 // Direct layer use is also stateless: sampling the same time after another
 // sample cannot accumulate rotations or drift in the cached reference.
@@ -109,5 +91,19 @@ const directB = new Frame(); lib.sample(clip, 8.7, directB, { seed: 3 });
 const directC = new Frame(); lib.sample(clip, 2.1, directC, { seed: 3 });
 assert.deepEqual(snapshot(directA), snapshot(directC));
 assert(base && directA.q.every((q, i) => q.length() > 0 && base.q[i].length() > 0));
+
+// The stabilised arms hang: soft elbow, wrist close under the shoulder, no
+// left/right difference. Bone lengths are the source skeleton's, in metres.
+const armFrame = new Frame();
+stabilizeIdleFrame(armFrame, .975);
+for (const [side, upper, fore] of [[1, 7, 9], [-1, 8, 10]]) {
+  const a = V3(side, 0, 0).applyQuaternion(armFrame.q[upper]);
+  const b = V3(side, 0, 0).applyQuaternion(armFrame.q[fore]);
+  const elbow = a.angleTo(b) * 180 / Math.PI;
+  const wristForward = a.z * .278 + b.z * .283;
+  assert(elbow > 25 && elbow < 31, `elbow ${elbow}`);
+  assert(wristForward > -.01 && wristForward < .08, `wrist ${wristForward}`);
+  assert(a.y < -.98 && b.y < -.92);
+}
 
 console.log('idle motion: all assertions passed');

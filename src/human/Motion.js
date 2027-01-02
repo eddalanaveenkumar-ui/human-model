@@ -13,19 +13,10 @@ export const UPPER = [0, .55, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0,
 
 /** one sampled frame: joint turns, hip centre (metres, source scale), finger bends, contacts */
 export class Frame {
-  constructor() { this.q = Array.from({ length: J }, () => Q4()); this.hip = V3(); this.curl = new Float32Array(10); this.foot = [1, 1]; this.grip = [0, 0, 0, 0]; this.lr = V3(); this.idleWeight = 0; }
-  copy(f) { f.q.forEach((q, i) => this.q[i].copy(q)); this.hip.copy(f.hip); this.curl.set(f.curl); for (let i = 0; i < 2; i++) this.foot[i] = f.foot[i]; for (let i = 0; i < 4; i++) this.grip[i] = f.grip[i]; this.lr.copy(f.lr); this.idleWeight = f.idleWeight || 0; return this; }
+  constructor() { this.q = Array.from({ length: J }, () => Q4()); this.hip = V3(); this.curl = new Float32Array(10); this.foot = [1, 1]; this.grip = [0, 0, 0, 0]; this.lr = V3(); }
+  copy(f) { f.q.forEach((q, i) => this.q[i].copy(q)); this.hip.copy(f.hip); this.curl.set(f.curl); for (let i = 0; i < 2; i++) this.foot[i] = f.foot[i]; for (let i = 0; i < 4; i++) this.grip[i] = f.grip[i]; this.lr.copy(f.lr); return this; }
   /** mix towards another frame; `mask` limits the mix to some joints */
-  mix(f, w, mask = null) { if (w <= 0) return this; for (let i = 0; i < J; i++) { const k = mask ? mask[i] * w : w; if (k > 0) this.q[i].slerp(f.q[i], k); } for (let i = 0; i < 10; i++) this.curl[i] += (f.curl[i] - this.curl[i]) * w; this.lr.lerp(f.lr, w);
-    if (!mask) this.idleWeight += ((f.idleWeight || 0) - this.idleWeight) * w;
-    else {
-      // Only an arm blend can change the standing-idle splay weight. Taking
-      // the lower of the two weights prevents a walk or weapon upper-body
-      // layer from being mistaken for a fully relaxed standing idle.
-      const armMix = clamp(Math.max(mask[7] || 0, mask[8] || 0, mask[9] || 0, mask[10] || 0, mask[11] || 0, mask[12] || 0) * w, 0, 1), target = Math.min(this.idleWeight, f.idleWeight || 0);
-      this.idleWeight += (target - this.idleWeight) * armMix;
-    }
-    if (!mask) { this.hip.lerp(f.hip, w); if (w > .5) { for (let i = 0; i < 2; i++) this.foot[i] = f.foot[i]; for (let i = 0; i < 4; i++) this.grip[i] = f.grip[i]; } } return this; }
+  mix(f, w, mask = null) { if (w <= 0) return this; for (let i = 0; i < J; i++) { const k = mask ? mask[i] * w : w; if (k > 0) this.q[i].slerp(f.q[i], k); } for (let i = 0; i < 10; i++) this.curl[i] += (f.curl[i] - this.curl[i]) * w; this.lr.lerp(f.lr, w); if (!mask) { this.hip.lerp(f.hip, w); if (w > .5) { for (let i = 0; i < 2; i++) this.foot[i] = f.foot[i]; for (let i = 0; i < 4; i++) this.grip[i] = f.grip[i]; } } return this; }
   mirror() { const t = this.q.map(q => q.clone()); for (let i = 0; i < J; i++) { const s = t[SWAP[i]]; this.q[i].set(s.x, -s.y, -s.z, s.w); } this.hip.x *= -1; for (let i = 0; i < 5; i++) { const a = this.curl[i]; this.curl[i] = this.curl[i + 5]; this.curl[i + 5] = a; } this.foot.reverse(); [this.grip[0], this.grip[1], this.grip[2], this.grip[3]] = [this.grip[1], this.grip[0], this.grip[3], this.grip[2]]; return this; }
 }
 
@@ -49,9 +40,6 @@ export class MotionLibrary {
     for (let j = 0; j < J; j++) { const A = (a * J + j) * 4, B = (b * J + j) * 4; _a.set(q[A], q[A + 1], q[A + 2], q[A + 3]).normalize(); _b.set(q[B], q[B + 1], q[B + 2], q[B + 3]).normalize(); out.q[j].slerpQuaternions(_a, _b, f); }
     const L = (s, z) => s[a * 3 + z] + (s[b * 3 + z] - s[a * 3 + z]) * f; out.hip.set(L(h, 0), L(h, 1), L(h, 2)); out.lr.set(L(r, 0), L(r, 1), L(r, 2)); if (drift) { const u = t / D; out.hip.x -= c.net[0] * u + c.mean[0]; out.hip.z -= c.net[2] * u + c.mean[1]; }
     for (let j = 0; j < 10; j++) out.curl[j] = (cu[a * 10 + j] + (cu[b * 10 + j] - cu[a * 10 + j]) * f) / 255; const n = f < .5 ? a : b; for (let j = 0; j < 2; j++) out.foot[j] = k[n * 2 + j]; for (let j = 0; j < 4; j++) out.grip[j] = g[n * 4 + j];
-    // Frames are reusable scratch objects. Never let a previous idle sample
-    // suppress splay on a newly sampled walk, action, or weapon clip.
-    out.idleWeight = 0;
     if (c.name === 'Breathing Idle') {
       if (!idle) relax(out);
       else {
@@ -84,12 +72,8 @@ export class Retargeter {
   /** write a frame into the rig. rootP / rootQ place the clip's origin in the world */
   apply(f, rootP, rootQ) {
     const { rig, A } = this, q = rig.q; for (let i = 0; i < J; i++) q[i].copy(rootQ).multiply(f.q[i]).multiply(A[i]);
-    // Wide hips, thick thighs or big lats push the arms outwards. The
-    // stabilized standing-idle chain already has its own clearance, so fade
-    // this legacy correction with the frame's idle weight instead of adding
-    // it on top of the neutral pose. Every non-idle frame keeps the old value.
-    const splay = this.splay * (1 - clamp(f.idleWeight || 0, 0, 1));
-    if (splay > .001) for (const [s, k] of [['L', 1], ['R', -1]]) { const i = MID['uarm' + s]; _v.copy(rig.dir['ua' + s]).applyQuaternion(q[i]); const out = _p.set(k, 0, 0).applyQuaternion(q[MID.chest]).dot(_v), need = Math.sin(splay) - out, down = clamp(-_v.y * 1.6 - .5); if (down > 0 && need > 0) { const g = Math.asin(Math.min(.6, need)) * down; _w.set(0, 0, 1).applyQuaternion(q[MID.chest]); _a.setFromAxisAngle(_w, k * g); for (const n of ['uarm', 'farm', 'hand']) q[MID[n + s]].premultiply(n === 'uarm' ? _a : _b.setFromAxisAngle(_w, k * g * .45)); } }
+    // wide hips, thick thighs or big lats push the arms outwards
+    if (this.splay > .001) for (const [s, k] of [['L', 1], ['R', -1]]) { const i = MID['uarm' + s]; _v.copy(rig.dir['ua' + s]).applyQuaternion(q[i]); const out = _p.set(k, 0, 0).applyQuaternion(q[MID.chest]).dot(_v), need = Math.sin(this.splay) - out, down = clamp(-_v.y * 1.6 - .5); if (down > 0 && need > 0) { const g = Math.asin(Math.min(.6, need)) * down; _w.set(0, 0, 1).applyQuaternion(q[MID.chest]); _a.setFromAxisAngle(_w, k * g); for (const n of ['uarm', 'farm', 'hand']) q[MID[n + s]].premultiply(n === 'uarm' ? _a : _b.setFromAxisAngle(_w, k * g * .45)); } }
     _v.set(f.hip.x * this.k, this.hipY(f.hip.y), f.hip.z * this.k).applyQuaternion(rootQ).add(rootP); rig.pelvisPos.copy(_v).sub(_w.copy(this.hipMid).applyQuaternion(q[0]));
     for (const [s, k] of [['L', 1], ['R', -1]]) this._leg(f, s, k, rootQ);
     rig.curl = { L: [f.curl[2], f.curl[0]], R: [f.curl[7], f.curl[5]], f: f.curl };
