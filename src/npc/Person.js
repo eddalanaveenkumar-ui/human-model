@@ -8,6 +8,7 @@ import { BodyPhysics } from '../HumanPhysics/BodyPhysics.js';
 import { HairPhysics } from '../HumanPhysics/HairPhysics.js';
 import { SkinDeformation } from '../HumanPhysics/SkinDeformation.js';
 import { updateFacialUniforms } from '../human/FacialShader.js';
+import { CoSpeechBody, applyCoSpeechBody } from '../human/CoSpeechBody.js';
 
 const HZ = [0, 1 / 30, 1 / 12], A = new Frame(), B = new Frame(), TRUNK = ['spine', 'chest', 'clavL', 'clavR', 'uarmL', 'uarmR', 'farmL', 'farmR', 'handL', 'handR'], _q = Q4(), _v = V3(), _w = V3(), O = V3();
 export class Person {
@@ -15,7 +16,7 @@ export class Person {
     Object.assign(this, { b, lib, col, group: b.group, h: b.heightM }); const R = this.R = rng(seed * 131 + 5), s = b.s; this.rig = new Rig(b.model); this.rig.fastHands = true; this.ret = new Retargeter(this.rig, lib.src); this.ret.splay = b.splay; this.feet = new FootIK(this.rig, col); this.soft = new BodyPhysics(this.rig); this.soft.configure(s); this.skin = new SkinDeformation({ mats: b.mats });
     if (b.hair) { this.hair = new HairPhysics(b.model, this.rig); this.hair.direct = true; Object.assign(this.hair, b.hair); }
     const old = ss(45, 80, s.age), heavy = clamp((s.weight - .55) / .4); this.pace = clamp((1.22 + (R() - .5) * .5) * (this.h / 1.72) * (1 - old * .35) * (1 - heavy * .15), .7, 1.75); this.slouch = (R() - .42) * .14 + old * .16; this.headFwd = (R() - .4) * .12; this.swing = .65 + R() * .5; this.sway = (1 - s.gender) * (.5 + R() * .8); this.jogger = R() < .08 && old < .2;
-    this.pos = V3(); this.yaw = 0; this.v = 0; this.phase = R(); this.t = R() * 40; this.acc = 0; this.lod = -1; this.target = null; this.wait = 0; this.think = R() * .2; this.steer = 0; this.base = V3(); this.gy = 0; this.hit = 9; this.blinkT = R() * 4; this.look = 0; this.lean = 0; this.push = V3(); this.F = new Frame(); this.p = {};
+    this.pos = V3(); this.yaw = 0; this.v = 0; this.phase = R(); this.t = R() * 40; this.acc = 0; this.lod = -1; this.target = null; this.wait = 0; this.think = R() * .2; this.steer = 0; this.base = V3(); this.gy = 0; this.hit = 9; this.blinkT = R() * 4; this.look = 0; this.lean = 0; this.push = V3(); this.F = new Frame(); this.p = {}; this.speechBody = new CoSpeechBody({ seed });
   }
   place(p, yaw) { this.pos.copy(p); this.gy = p.y; this.yaw = yaw; this.feet.reset(); this.acc = 9; }
   /** shoved, punched or brushed by something */
@@ -46,6 +47,15 @@ export class Person {
   animate(dt, crowd) {
     this.acc += dt; if (this.acc < HZ[this.lod]) { this.group.matrix.makeTranslation(this.pos.x - this.base.x, this.pos.y - this.base.y, this.pos.z - this.base.z); return false; } dt = Math.min(.1, this.acc); this.acc = 0;
     const { rig, lib, ret, F } = this, k = ret.k, near = this.lod === 0, W = lib.get('Walking'), run = ss(1.9, 3, this.v), g = ss(.05, .55, this.v), stride = Math.max(.35, W.stride * k * clamp(this.v / (W.speed * k), .6, 1.15)); this.phase = (this.phase + this.v / (stride + (lib.get('Running').stride * k * .8 - stride) * run) * dt) % 1;
+    // Partner conversations use the same bounded body sampler as the player.
+    // Keep the lightweight jaw waveform, but give it a visible torso/arm layer.
+    const talking = this.lod < 2 && !!this.partner && Math.sin(this.t * .7 + this.phase) > 0;
+    const talkAmount = talking ? Math.max(0, Math.sin(this.t * 11) * Math.sin(this.t * 3.1)) * .35 : 0;
+    this.speechBody.update(dt, talking ? {
+      time: this.t,
+      prosody: { activity: .65 + .35 * talkAmount, energy: .30 + .70 * talkAmount, stress: .40 + .20 * talkAmount },
+      beatPulse: Math.max(0, Math.sin(this.t * 8.5)) * talkAmount,
+    } : null, talking);
     lib.sample('Breathing Idle', this.t, F); if (g > .01) { lib.sample(W, (this.phase + W.strike) * W.duration, A); if (run > 0) { const r = lib.get('Running'); A.mix(lib.sample(r, (this.phase + r.strike) * r.duration, B), run); } if (this.swing < 1) A.mix(F, (1 - this.swing) * (1 - run), UPPER); const foot = [...A.foot]; F.mix(A, g); if (g > .3) { F.foot[0] = foot[0]; F.foot[1] = foot[1]; } }
     if (this.hit < 1.15) { const c = lib.get('Hit Reaction'); F.mix(lib.sample(c, c.duration * .3 + this.hit * 1.35, B, { loop: false }), ss(0, .09, this.hit) * ss(1.15, .8, this.hit)); }
     const Rq = rotY(this.yaw); ret.apply(F, this.pos, Rq); const X = _w.set(1, 0, 0).applyQuaternion(Rq).clone(), Zf = V3(0, 0, 1).applyQuaternion(Rq); // posture, lean into acceleration and turns
@@ -54,7 +64,7 @@ export class Person {
     if (this.lod < 2) { let ty = 0, tp = 0; const e = this.partner ? this.partner.head : crowd.player?.eye; if (e) { const d = _v.copy(e).sub(this.head || this.pos), l = Math.hypot(d.x, d.z); if (l < (this.partner ? 3 : 4.5)) { const y = angDiff(Math.atan2(d.x, d.z), this.yaw); if (Math.abs(y) < 1.35) { ty = clamp(y * .7, -.85, .85); tp = clamp(-Math.atan2(d.y, l) * .5, -.3, .3); } } } this.look = damp(this.look, ty, 4, dt); this.lookP = damp(this.lookP || 0, tp, 4, dt); rig.q[MID.neck].premultiply(rotY(this.look * .4)); rig.q[MID.head].premultiply(rotY(this.look)); if (Math.abs(this.lookP) > .01) rig.q[MID.head].multiply(rotX(this.lookP)); }
     if (this.lod < 2) {
       const b = (this.t - this.blinkT) / .2; if (b > 1) this.blinkT = this.t + 2.5 + this.R() * 3.5;
-      const c = b > 0 && b < 1 ? (b < .4 ? ss(0, .4, b) : 1 - ss(.4, 1, b)) : 0, talk = this.partner && Math.sin(this.t * .7 + this.phase) > 0 ? Math.max(0, Math.sin(this.t * 11) * Math.sin(this.t * 3.1)) * .35 : 0;
+      const c = b > 0 && b < 1 ? (b < .4 ? ss(0, .4, b) : 1 - ss(.4, 1, b)) : 0, talk = talkAmount;
       // Full and lite baked materials share this per-person uniform set. LOD 2
       // drops the oral meshes and does not evaluate this lightweight facial state.
       const fs = this.faceState ??= { asymL: 1, asymR: 1 };
@@ -72,6 +82,8 @@ export class Person {
       // Do not leave a previous near-LOD jaw/eye correction on a far skeleton.
       rig.setFace({});
     }
+    if (this.lod < 2) applyCoSpeechBody(rig, this.speechBody.state, { motion: g > .05, armPriority: g > .05 });
+    else this.speechBody.reset();
     rig.compute(); let lo = 9; for (const s of ['L', 'R']) { const y = _v.set(0, -rig.ankleH, .03).applyQuaternion(rig.q[MID['foot' + s]]).add(rig.wp[rig.bi['foot.' + s]]).y; lo = Math.min(lo, y); } const e = lo - this.pos.y; if (e < 0 || run < .5) { rig.pelvisPos.y -= Math.min(e, .05); rig.compute(); }
     if (near) { const sp = this.stance ??= { L: 1, R: 1 }; sp.L = F.foot[0]; sp.R = F.foot[1]; if (this.hit < 1.15) sp.L = sp.R = 1; this.feet.solve(sp, this.pos.y, dt); this._angles(); this.skin.joints(this.p, rig); rig.compute(); this.soft.update(dt); if (this.hair) { if (!this.hairOn) { this.hair.reset(); this.hairOn = true; } this.hair.update(dt, crowd.wind, 0); } }
     else { this.hairOn = false; if (this.b.hair) this._rigidHair(); }
@@ -80,6 +92,6 @@ export class Person {
   _angles() { const { rig, p } = this, d = (k, n) => V3().copy(rig.dir[k]).applyQuaternion(rig.q[MID[n]]); for (const s of ['L', 'R']) { p['elF' + s] = d('ua' + s, 'uarm' + s).angleTo(d('fa' + s, 'farm' + s)); p['knF' + s] = d('th' + s, 'thigh' + s).angleTo(d('sh' + s, 'shin' + s)); const t = d('th' + s, 'thigh' + s).applyQuaternion(_q.copy(rig.q[0]).invert()); p['hipF' + s] = Math.atan2(t.z, -t.y); p['shF' + s] = 0; } }
   _rigidHair() { const { rig } = this, h = rig.bi.head, b0 = rig.bi.hair_0_0, n = this.b.hair.chains.length * 5, H = this.b.model.heads; for (let i = 0; i < n; i++) { rig.wq[b0 + i].copy(rig.wq[h]); rig.wp[b0 + i].copy(H[b0 + i]).sub(H[h]).applyQuaternion(rig.wq[h]).add(rig.wp[h]); } }
   _upload() { const { rig } = this, { heads } = this.b.model, M = this.b.skeleton.boneMatrices; for (let b = 0; b < rig.n; b++) { const { x, y, z, w } = rig.wq[b], p = rig.wp[b], h = heads[b], o = b * 16; const a = 1 - 2 * (y * y + z * z), c = 2 * (x * y - z * w), d = 2 * (x * z + y * w), e = 2 * (x * y + z * w), f = 1 - 2 * (x * x + z * z), g = 2 * (y * z - x * w), i = 2 * (x * z - y * w), j = 2 * (y * z + x * w), k = 1 - 2 * (x * x + y * y); M[o] = a; M[o + 1] = e; M[o + 2] = i; M[o + 4] = c; M[o + 5] = f; M[o + 6] = j; M[o + 8] = d; M[o + 9] = g; M[o + 10] = k; M[o + 12] = p.x - (a * h.x + c * h.y + d * h.z); M[o + 13] = p.y - (e * h.x + f * h.y + g * h.z); M[o + 14] = p.z - (i * h.x + j * h.y + k * h.z); M[o + 15] = 1; } this.b.skeleton.boneTexture.needsUpdate = true; }
-  setLod(l) { if (l === this.lod) return; this.lod = l; this.acc = 9; this.b.lods.forEach((L, i) => { for (const m of L) m.visible = i === l; }); this.feet.reset(); }
+  setLod(l) { if (l === this.lod) return; this.lod = l; this.acc = 9; if (l === 2) this.speechBody.reset(); this.b.lods.forEach((L, i) => { for (const m of L) m.visible = i === l; }); this.feet.reset(); }
 }
 void THREE; void O;

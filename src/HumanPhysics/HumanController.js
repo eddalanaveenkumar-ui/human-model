@@ -22,6 +22,7 @@ import { MotionController } from './MotionController.js';
 import { CombatSystem } from './CombatSystem.js';
 import { FacialAnimation, DEFAULT_SPEECH_TEXT } from '../human/FacialAnimation.js';
 import { BiomechanicsController } from '../human/Biomechanics.js';
+import { CoSpeechBody, applyCoSpeechBody } from '../human/CoSpeechBody.js';
 
 const D = o => { const p = neutralPose(); for (const k in o) p[k] = /curl|thumb|^p[xyz]$/.test(k) ? o[k] : o[k] * DEG; return p; }, LR = o => { const r = {}; for (const k in o) { r[k + 'L'] = o[k]; r[k + 'R'] = o[k]; } return r; };
 const GETUP = {
@@ -30,7 +31,7 @@ const GETUP = {
 
 export class HumanController {
   constructor(model, col, scene) {
-    this.model = model; this.col = col; this.rig = new Rig(model); this.speech = new FacialAnimation(model, this.rig, { seed: model.state?.seed ?? 1 }); this.biomechanics = new BiomechanicsController({ enabled: false }).attach(this.rig); this.faceControls = this.speech.params; this.move = new MovementPhysics(col); this.feet = new FootIK(this.rig, col); this.hands = new HandIK(this.rig); this.balance = new BalanceController(this.rig); this.jump = new JumpSystem(); this.muscles = new MuscleController(); this.skinDef = new SkinDeformation(model); this.body = new BodyPhysics(this.rig); this.ragdoll = new RagdollSystem(col, this.rig); this.skin = new CpuSkin(model, this.rig); this.speech.skin = this.skin; this.hair = new HairPhysics(model, this.rig); this.cloth = new ClothPhysics(model, this.rig, this.skin); this.acc = new AccessoryPhysics(model, this.rig, this.skin); this.water = new WaterPhysics(); this.interact = new InteractionPhysics(col, scene);
+    this.model = model; this.col = col; this.rig = new Rig(model); this.speech = new FacialAnimation(model, this.rig, { seed: model.state?.seed ?? 1 }); this.coSpeech = new CoSpeechBody({ seed: model.state?.seed ?? 1 }); this.biomechanics = new BiomechanicsController({ enabled: false }).attach(this.rig); this.faceControls = this.speech.params; this.move = new MovementPhysics(col); this.feet = new FootIK(this.rig, col); this.hands = new HandIK(this.rig); this.balance = new BalanceController(this.rig); this.jump = new JumpSystem(); this.muscles = new MuscleController(); this.skinDef = new SkinDeformation(model); this.body = new BodyPhysics(this.rig); this.ragdoll = new RagdollSystem(col, this.rig); this.skin = new CpuSkin(model, this.rig); this.speech.skin = this.skin; this.hair = new HairPhysics(model, this.rig); this.cloth = new ClothPhysics(model, this.rig, this.skin); this.acc = new AccessoryPhysics(model, this.rig, this.skin); this.water = new WaterPhysics(); this.interact = new InteractionPhysics(col, scene);
     this.input = { x: 0, z: 0, run: false, jump: false }; this.wish = V3(); this.state = 'ground'; this.phase = 0; this.speed = 0; this.time = 0; this.pose = neutralPose(); this.P = neutralPose(); this.posePreset = null; this.stance = { L: 1, R: 1 }; this.wind = V3(); this.windBase = 0; this.windDir = .6; this.face = { smile: 0, serious: 0, raise: 0, blink: true, gaze: true, talk: false, speechRate: 1 }; this.blend = null; this.mass = 70; this.muscleTone = .35; this.camYaw = 0; this.look = null; this.acc2 = 0; this.shift = 0; this.root = null; this.flinch = 0; this.autoRecover = true;
   }
   /** switch from generated movement to the converted motion-capture clips */
@@ -39,6 +40,7 @@ export class HumanController {
    * can be supplied as options.audio; its currentTime then drives the viseme clock. */
   speak(text = DEFAULT_SPEECH_TEXT, options = {}) {
     this.face.talk = text || true; this.face.speechRate = options.rate ?? this.face.speechRate ?? 1;
+    this.coSpeech?.reset();
     this.speech.setText(text || DEFAULT_SPEECH_TEXT, { ...options, rate: this.face.speechRate, manual: true, autoDemo: false });
     return this.speech;
   }
@@ -58,11 +60,11 @@ export class HumanController {
   setBiomechanicsEnabled(enabled) { this.biomechanics.setEnabled(enabled); return this.biomechanics.enabled; }
   setBiomechanicsLayer(name, enabled) { this.biomechanics.setLayer(name, enabled); return this.biomechanics; }
   getBiomechanicsReport() { return this.biomechanics.getReport(this.rig); }
-  setSpeechAnalysis(input, options = {}) { this.face.talk = true; return this.speech.setSpeechAnalysis(input, options); }
+  setSpeechAnalysis(input, options = {}) { this.face.talk = true; this.coSpeech?.reset(); return this.speech.setSpeechAnalysis(input, options); }
   setProsody(patch = null) { return this.speech.setProsody(patch); }
   setBeatPulses(beats = []) { return this.speech.setBeatPulses(beats); }
   consumeSpeechCues() { return this.speech.consumeSpeechCues(); }
-  getSpeechSnapshot() { return { ...this.speech.snapshot(), director: this.speech.director?.snapshot() }; }
+  getSpeechSnapshot() { return { ...this.speech.snapshot(), director: this.speech.director?.snapshot(), body: this.coSpeech?.snapshot() }; }
   // Emotion hooks deliberately sit beside, not inside, the talking API.
   setEmotion(name, intensity = 1, options = {}) { this.speech.setEmotion(name, intensity, options); return this.speech.emotionState; }
   setEmotions(primary, secondary, blend = .5, intensity = 1, options = {}) { this.speech.setEmotions(primary, secondary, blend, intensity, options); return this.speech.emotionState; }
@@ -73,7 +75,7 @@ export class HumanController {
   enableAudioEmotion(enabled) { return this.speech.enableAudioEmotion(enabled); }
   getEmotionSnapshot() { return this.speech.emotions.snapshot(); }
   /** call after every shape / outfit change */
-  rebuild(s) { this.s = s; this.speech?.setSeed(s.seed); this.headUp = undefined; this.rig.rebind(); this.motion?.rebind(); this._qn = null; this.mass = this.model.volume() * (1.005 + (s.muscle - s.weight) * .03); this.fem = 1 - s.gender; if (this.ragdoll.active) { this.ragdoll.stop(); this.setState('ground'); } this.ragdoll.build(this.mass); this.move.resize(this.model.heightM, this.mass); this.body.configure(s); this.body.reset(); this.feet.reset(); this._pose(1 / 60); this.rig.commit(); this.skin.update(); this.hair.setup(); this.cloth.setup(); this.acc.setup(s); this._reset = true; this._secondary(1 / 60); }
+  rebuild(s) { this.s = s; this.speech?.setSeed(s.seed); this.coSpeech?.setSeed(s.seed).reset(); this.headUp = undefined; this.rig.rebind(); this.motion?.rebind(); this._qn = null; this.mass = this.model.volume() * (1.005 + (s.muscle - s.weight) * .03); this.fem = 1 - s.gender; if (this.ragdoll.active) { this.ragdoll.stop(); this.setState('ground'); } this.ragdoll.build(this.mass); this.move.resize(this.model.heightM, this.mass); this.body.configure(s); this.body.reset(); this.feet.reset(); this._pose(1 / 60); this.rig.commit(); this.skin.update(); this.hair.setup(); this.cloth.setup(); this.acc.setup(s); this._reset = true; this._secondary(1 / 60); }
   setState(s) { if (s === this.state) return; const from = this.state; this.state = s; if (s === 'ground' && from !== 'air') { this.feet.reset(); } if (from === 'climb' || from === 'swim' || from === 'enter' || from === 'drive') this._startBlend(.35); if (s === 'swim' || s === 'climb' || s === 'enter') { this.interact.release(); this._startBlend(.35); this.feet.reset(); } }
   _startBlend(t) { this.blend = { t: 0, T: t, q: this.rig.q.map(q => q.clone()), p: this.rig.pelvisPos.clone(), o: this.move.pos.clone() }; }
   rootAt(p, yaw) { this.root = { p, q: rotY(yaw) }; }
@@ -146,7 +148,9 @@ export class HumanController {
     this.skinDef.update(dt, this.muscles, this.s || { muscle: .5, weight: .5 }); this.skinDef.apply(p); this._gaze(p, dt);
     this._faceUnits(dt, p);
     this.biomechanics.applyPose(p, rig, dt, { motion: !!this._um, ik: this._handIKPriority(), emotion: this.speech?.emotions?.state, speechEnergy: this.speech?.state.energy || 0 });
-    this.biomechanics.guardPose(p); rig.setFromPose(p, rootP, rootQ); rig.compute();
+    this.biomechanics.guardPose(p); rig.setFromPose(p, rootP, rootQ);
+    applyCoSpeechBody(rig, this.coSpeech?.state, { motion: !!this._um, ik: this._handIKPriority(), armPriority: this._coSpeechArmPriority() });
+    rig.compute();
     if (fit) { const gy = rootP.y, low = this._lowest(); const err = low - gy; rig.pelvisPos.y -= err - (p.flight || 0) * this.model.heightM * .55 * 1; if (this.state === 'getup') { rig.compute(); if (this.gt > K_LOCK[this.gk]) { const f = this._feetMid(); this.glock ??= f.clone(); rig.pelvisPos.x += this.glock.x - f.x; rig.pelvisPos.z += this.glock.z - f.z; } } rig.compute(); }
     if (this.blend) { const b = this.blend; b.t += dt; const w = 1 - ss(0, b.T, b.t); if (w <= 0) this.blend = null; else { rig.q.forEach((q, i) => q.slerp(b.q[i], w)); rig.pelvisPos.lerp(_bp.copy(b.p).add(m.pos).sub(b.o), w); rig.compute(); } }
     if (planted && !this.blend) this.feet.solve(this.stance, m.pos.y, dt, { mu: m.surface === 'ice' ? .07 : 1 }); else if (this.state !== 'ground') this.feet.reset(); if (planted) rig.compute();
@@ -155,6 +159,15 @@ export class HumanController {
   }
   _useMotion() { const M = this.motion, I = this.interact; if (!M?.on) return false; if (M.preview || this.state === 'act') return true; if (this.state === 'enter') return this.seq?.k === 'approach'; if (this.state === 'ground' || this.state === 'air') return !(this.posePreset && this.speed < .4) && !I.pull && !((this.pushLean || 0) > .2) && !((this.bend || 0) > .04); return this.state === 'swim' || this.state === 'climb' || this.state === 'drive'; }
   _handIKPriority() { const h = this.hands?.h; return this.state === 'climb' || !!(h && ['L', 'R'].some(s => h[s].on || h[s].w > .001)); }
+  /** Co-speech may accent a breathing idle, but never fight an authored arm pose.
+   * Torso/head accents remain independent of hand IK, which solves afterwards. */
+  _coSpeechArmPriority(M = this.motion) {
+    const motion = M?.on ? M : null, preview = motion?.preview?.c?.name;
+    return this._handIKPriority() || this.state !== 'ground' || this.speed > .5 ||
+      !!this.posePreset || !!(this.interact?.held || this.interact?.pull || (this.balance?.arms || 0) > .05) ||
+      !!(motion && (motion.act || motion.path || motion.crouch || motion.strafe ||
+        (preview && preview !== 'Breathing Idle') || (motion.armed && this.combat?.aiming)));
+  }
   _prepareHandIK() {
     if (!this._handIKPriority()) return false;
     // Clear independent digit corrections before HandIK's own compute(). The
@@ -168,7 +181,9 @@ export class HumanController {
     if (o.add > 0) { if (this.state === 'ground') { this.body.inertia(p, m); if (M.act?.def.root) { p.pP = p.pR = 0; } const sl = m.normal, up = -(sl.x * Math.sin(m.yaw) + sl.z * Math.cos(m.yaw)), g = M.g || 0; p.pP += clamp(up * .45, -.14, .26) * g; this._style(p, g); } this.balance.apply(p, m.yaw); if (this.throwT > 0) { const k = this.throwT > .25 ? 1 : -1.2; p.chY -= .4 * k; p.spY -= .15 * k; } const d = this.depth / this.model.heightM; if (d > .3 && this.state === 'ground') for (const s of ['L', 'R']) { p['shA' + s] += ss(.3, .6, d) * 45 * DEG; p['elF' + s] += ss(.3, .6, d) * 20 * DEG; } }
     this.skinDef.update(dt, this.muscles, this.s || { muscle: .5, weight: .5 }); this.skinDef.apply(p); this.busy = !!(M.act || M.path || M.armed && this.combat.aiming || M.preview && !/Idle|Driving/.test(M.preview.c.name)); this._gaze(p, dt); this._faceUnits(dt, p);
     this.biomechanics.applyPose(p, rig, dt, { motion: true, ik: this._handIKPriority(), emotion: this.speech?.emotions?.state, speechEnergy: this.speech?.state.energy || 0 });
-    this.biomechanics.guardPose(p); rig.setFromPose(p, O3, _iq.identity()); const A = this._qa ??= rig.q.map(() => Q4()); rig.q.forEach((q, i) => A[i].copy(q).multiply(this._qn[i])); const inv = _iq.copy(o.q).invert(); M.ret.apply(f, o.p, o.q); rig.q.forEach((q, i) => q.premultiply(_dq.copy(o.q).multiply(A[i]).multiply(inv))); rig.pelvisPos.add(V3(p.px, p.py, p.pz).applyQuaternion(o.q)); if (this.balance.arms > .1) for (let i = 0; i < 10; i++) f.curl[i] *= 1 - this.balance.arms * .35; rig.compute();
+    this.biomechanics.guardPose(p); rig.setFromPose(p, O3, _iq.identity()); const A = this._qa ??= rig.q.map(() => Q4()); rig.q.forEach((q, i) => A[i].copy(q).multiply(this._qn[i])); const inv = _iq.copy(o.q).invert(); M.ret.apply(f, o.p, o.q); rig.q.forEach((q, i) => q.premultiply(_dq.copy(o.q).multiply(A[i]).multiply(inv))); rig.pelvisPos.add(V3(p.px, p.py, p.pz).applyQuaternion(o.q));
+    applyCoSpeechBody(rig, this.coSpeech?.state, { motion: true, ik: this._handIKPriority(), armPriority: this._coSpeechArmPriority(M) });
+    if (this.balance.arms > .1) for (let i = 0; i < 10; i++) f.curl[i] *= 1 - this.balance.arms * .35; rig.compute();
     const S = f.foot; this.stance.L = o.plant ? S[0] : 0; this.stance.R = o.plant ? S[1] : 0; if (o.floor !== 'none') { const body = M.preview || M.act || this.state === 'act', low = this._lowest(body), gy = o.floor === 'raise' && this.state === 'act' ? (this.col.ground(rig.pelvisPos, .5, 2)?.point.y ?? 0) : o.p.y, e = low - gy; let y = e < 0 ? -e : 0; if (o.floor === 'snap' && e > 0 && (S[0] || S[1])) y = -Math.min(e, .06); this.lift = damp(this.lift || 0, y, e < 0 ? 40 : 14, dt); rig.pelvisPos.y += e < 0 ? Math.max(y, this.lift) : this.lift; rig.compute(); }
     if (this.blend) { const b = this.blend; b.t += dt; const w = 1 - ss(0, b.T, b.t); if (w <= 0) this.blend = null; else { rig.q.forEach((q, i) => q.slerp(b.q[i], w)); rig.pelvisPos.lerp(_bp.copy(b.p).add(m.pos).sub(b.o), w); rig.compute(); } }
     if (o.plant && ground && !this.blend) { this.feet.solve(this.stance, m.pos.y, dt, { mu: m.surface === 'ice' ? .07 : 1 }); rig.compute(); } else this.feet.reset();
@@ -200,7 +215,10 @@ export class HumanController {
       const active = !!f.talk || speech.playing;
       speech.update(dt, active);
       if (speech.manual && !speech.playing && f.talk) { f.talk = false; speech.manual = false; }
-    }
+      // The body layer reads the same director sample as the face. It is
+      // independent of the opt-in anatomical biomechanics switches.
+      this.coSpeech.update(dt, speech.director?.sample(speech.time) || null, active && speech.playing);
+    } else this.coSpeech.update(dt, null, false);
     const emotion = speech?.emotions?.state;
     if (p && emotion) {
       // Breathing and shoulder motion are body-pose layers, not facial morphs.
