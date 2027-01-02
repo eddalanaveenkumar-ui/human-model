@@ -5,6 +5,7 @@ import * as THREE from 'three';
 import { loadPack } from '../core/assets.js';
 import { V3, Q4, clamp, rotY, rotZ, DEG } from '../core/math.js';
 import { MID } from './Rig.js';
+import { applyIdleFrame, stabilizeIdleFrame } from './IdleMotion.js';
 
 const J = 21, SWAP = [0, 1, 2, 3, 4, 6, 5, 8, 7, 10, 9, 12, 11, 14, 13, 16, 15, 18, 17, 20, 19];
 /** joints that belong to the upper body (used for aiming, reloading or punching while walking) */
@@ -24,18 +25,33 @@ function relax(f) { for (const i of [13, 14, 15, 16, 17, 18, 19, 20]) f.q[i].sle
 const _id = Q4(), _z = V3(0, 0, 1), _x = V3(1, 0, 0);
 
 export class MotionLibrary {
-  static async load() { const l = new MotionLibrary(), p = await loadPack('motions'); l.p = p; l.src = p.meta.source; l.clips = new Map(); for (const c of p.meta.clips) l.clips.set(c.name, l._prepare(c)); return l; }
+  static async load() { const l = new MotionLibrary(), p = await loadPack('motions'); l.p = p; l.src = p.meta.source; l.clips = new Map(); l._idleBases = new Map(); for (const c of p.meta.clips) l.clips.set(c.name, l._prepare(c)); return l; }
   get(n) { const c = this.clips.get(n); if (!c) throw new Error('No movement called ' + n); return c; }
   _prepare(c) { const { h, k } = this.p, n = c.frames, o = c.start, m = [0, 0]; for (let i = 0; i < n; i++) { const u = i / (n - 1); m[0] += (h[(o + i) * 3] - c.net[0] * u) / n; m[1] += (h[(o + i) * 3 + 2] - c.net[2] * u) / n; }
     c.mean = m; c.first = V3(h[o * 3], h[o * 3 + 1], h[o * 3 + 2]); c.last = c.first.clone().add(V3(...c.net)); c.speed = Math.hypot(c.net[0], c.net[2]) / c.duration; c.stride = Math.hypot(c.net[0], c.net[2]);
     c.strike = 0; for (let i = 1; i < n; i++) if (k[(o + i) * 2] && !k[(o + i - 1) * 2]) { c.strike = i / (n - 1); break; } return c; }
-  /** @param drift remove the travel of a looping clip so the character stays over its root */
-  sample(name, t, out, { loop = true, drift = true } = {}) {
-    const c = typeof name === 'string' ? this.get(name) : name, { q, h, r, c: cu, k, g } = this.p, D = c.duration; t = loop ? ((t % D) + D) % D : clamp(t, 0, D);
+  /** @param drift remove the travel of a looping clip so the character stays over its root
+   *  @param idle apply the shared standing-idle layer to Breathing Idle
+   *  @param seed choose a repeatable phase for that layer */
+  sample(name, t, out, { loop = true, drift = true, idle = true, seed = 1 } = {}) {
+    const c = typeof name === 'string' ? this.get(name) : name, { q, h, r, c: cu, k, g } = this.p, D = c.duration, idleTime = t;
+    t = loop ? ((t % D) + D) % D : clamp(t, 0, D);
     const x = t * 30, i = Math.min(c.frames - 2, x | 0), f = x - i, a = c.start + i, b = a + 1;
     for (let j = 0; j < J; j++) { const A = (a * J + j) * 4, B = (b * J + j) * 4; _a.set(q[A], q[A + 1], q[A + 2], q[A + 3]).normalize(); _b.set(q[B], q[B + 1], q[B + 2], q[B + 3]).normalize(); out.q[j].slerpQuaternions(_a, _b, f); }
     const L = (s, z) => s[a * 3 + z] + (s[b * 3 + z] - s[a * 3 + z]) * f; out.hip.set(L(h, 0), L(h, 1), L(h, 2)); out.lr.set(L(r, 0), L(r, 1), L(r, 2)); if (drift) { const u = t / D; out.hip.x -= c.net[0] * u + c.mean[0]; out.hip.z -= c.net[2] * u + c.mean[1]; }
-    for (let j = 0; j < 10; j++) out.curl[j] = (cu[a * 10 + j] + (cu[b * 10 + j] - cu[a * 10 + j]) * f) / 255; const n = f < .5 ? a : b; for (let j = 0; j < 2; j++) out.foot[j] = k[n * 2 + j]; for (let j = 0; j < 4; j++) out.grip[j] = g[n * 4 + j]; if (c.name === 'Breathing Idle') relax(out); return out;
+    for (let j = 0; j < 10; j++) out.curl[j] = (cu[a * 10 + j] + (cu[b * 10 + j] - cu[a * 10 + j]) * f) / 255; const n = f < .5 ? a : b; for (let j = 0; j < 2; j++) out.foot[j] = k[n * 2 + j]; for (let j = 0; j < 4; j++) out.grip[j] = g[n * 4 + j];
+    if (c.name === 'Breathing Idle') {
+      if (!idle) relax(out);
+      else {
+        let base = this._idleBases?.get(c);
+        if (!base) {
+          base = new Frame(); this.sample(c, 0, base, { idle: false }); stabilizeIdleFrame(base, this.src.hipY);
+          (this._idleBases ??= new Map()).set(c, base);
+        }
+        applyIdleFrame(out, base, idleTime, seed);
+      }
+    }
+    return out;
   }
 }
 
