@@ -2,7 +2,8 @@
 // The captured clip supplies the relaxed upper-body reference. Its large
 // weight-transfer cycle is deliberately not used as the standing idle: people
 // breathe and shift their weight on different, non-repeating-feeling rhythms.
-import { V3, Q4, clamp } from '../core/math.js';
+import { Matrix4 } from 'three';
+import { V3, Q4, clamp, DEG } from '../core/math.js';
 
 const TAU = Math.PI * 2;
 const X = V3(1, 0, 0), Y = V3(0, 1, 0), Z = V3(0, 0, 1);
@@ -37,32 +38,35 @@ const TORSO = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 const ROOT_TORSO = [0, ...TORSO];
 const CHEST = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 const HEAD = [3, 4];
-const DEG = Math.PI / 180;
-export const IDLE_ARM_POSE = Object.freeze({ abduction: 6 * DEG, flexion: -2 * DEG, elbow: 10 * DEG, curl: .3 });
-const axisAngle = (axis, angle) => Q4().setFromAxisAngle(axis, angle);
 
-/** Write an explicit relaxed arm chain into the source-space idle reference.
- * The mocap frame is a ready stance, so its shoulder/elbow angles must not be
- * inherited. These are world-space rotations relative to the T-pose; the
- * opposite Z signs mirror the chain without reversing its anatomical axes. */
-export function setNeutralArms(f, { preserveClavicles = false } = {}) {
-  const chest = f.q[2];
-  for (const [clav, uarm, farm, hand, k] of [[5, 7, 9, 11, 1], [6, 8, 10, 12, -1]]) {
-    if (!preserveClavicles) f.q[clav].copy(chest);
-    // Use the animated clavicle as the parent when it is supplied by the
-    // breathing layer. The neutral angles are relative to that parent, so the
-    // arms follow breathing without inheriting the mocap's ready stance.
-    const s = f.q[clav].clone()
-      .multiply(axisAngle(Z, k * IDLE_ARM_POSE.abduction))
-      .multiply(axisAngle(X, -IDLE_ARM_POSE.flexion));
-    f.q[uarm].copy(s).multiply(axisAngle(Z, -k * Math.PI / 2));
-    f.q[farm].copy(s).multiply(axisAngle(X, -IDLE_ARM_POSE.elbow)).multiply(axisAngle(Z, -k * Math.PI / 2));
-    // Copying the forearm source frame compensates for the small difference
-    // between the hand and forearm rest axes in Retargeter.A. After retargeting
-    // this gives aligned wrist/hand directions and palms facing the body.
-    f.q[hand].copy(f.q[farm]);
+/** Neutral hanging arms, in degrees from straight down: slightly out to the
+ * side, upper arm a touch behind the shoulder, elbow softly bent. */
+export const IDLE_ARMS = { out: 8, upperFwd: -8, forearmOut: 4, forearmFwd: 20 };
+
+const _m = new Matrix4(), _n = new Matrix4(), _yaw = Q4();
+/** World turn that takes a T-pose arm bone (along the side, palm down) to hang
+ * along the given angles, with the palm facing the thigh. */
+function hang(out, side, outDeg, fwdDeg) {
+  const o = outDeg * DEG, w = fwdDeg * DEG;
+  const along = V3(side * Math.sin(o), -Math.cos(o) * Math.cos(w), Math.cos(o) * Math.sin(w));
+  const palm = V3(-side, 0, -.15);
+  palm.addScaledVector(along, -palm.dot(along)).normalize();
+  const from = V3(side, 0, 0), down = V3(0, -1, 0);
+  _m.makeBasis(from, down, V3().crossVectors(from, down)).transpose();
+  _n.makeBasis(along, palm, V3().crossVectors(along, palm)).multiply(_m);
+  return out.setFromRotationMatrix(_n);
+}
+
+/** Replace the ready stance's raised arms (joints 7..12: upper arm, forearm,
+ * hand, left then right) with relaxed ones that follow the chest's heading. */
+function restArms(f) {
+  const x = V3(1, 0, 0).applyQuaternion(f.q[2]);
+  _yaw.setFromAxisAngle(Y, Math.atan2(-x.z, x.x));
+  for (const [i, side] of [[0, 1], [1, -1]]) {
+    hang(f.q[7 + i], side, IDLE_ARMS.out, IDLE_ARMS.upperFwd).premultiply(_yaw);
+    hang(f.q[9 + i], side, IDLE_ARMS.forearmOut, IDLE_ARMS.forearmFwd).premultiply(_yaw);
+    f.q[11 + i].copy(f.q[9 + i]); // straight wrist
   }
-  f.curl.fill(IDLE_ARM_POSE.curl);
 }
 
 /** Stabilise the captured reference once. The source idle is a ready stance;
@@ -70,10 +74,9 @@ export function setNeutralArms(f, { preserveClavicles = false } = {}) {
 export function stabilizeIdleFrame(f, sourceHipY) {
   for (let i = 13; i < 21; i++) f.q[i].slerp(_delta.identity(), .88);
   f.q[0].slerp(_delta.identity(), .35);
+  restArms(f);
   f.hip.set(0, sourceHipY, 0);
   f.foot[0] = f.foot[1] = 1;
-  f.idleWeight = 1;
-  setNeutralArms(f);
   return f;
 }
 
@@ -101,19 +104,17 @@ export function applyIdleFrame(f, base, time, seed) {
   // waves keep the shoulders from moving as one mechanical unit.
   rotate(f, CHEST, X, -c.breath * .025 + c.breathSlow * .002);
   rotate(f, CHEST, Z, -c.shift * .0035 + c.settle * .0008);
-  // The clavicles are procedural too. Copying the animated chest first keeps
-  // the captured clavicle pose from leaking into the shoulder chain.
-  f.q[5].copy(f.q[2]); f.q[6].copy(f.q[2]);
   rotate(f, 5, Z, -c.breath * .030 - c.breathSlow * .004 - c.shift * .0012);
   rotate(f, 6, Z, c.breath * .036 + c.breathSlow * .003 - c.shift * .0012);
   rotate(f, HEAD, X, c.breath * .0012);
   rotate(f, HEAD, Y, c.shift2 * .0018);
   rotate(f, HEAD, Z, -c.shift * .0018);
-  // Reassert the neutral chain after the procedural torso/clavicle motion.
-  // Otherwise the 6% live-mocap residue in the initial blend becomes a visible
-  // ready stance, and the small arm follow-through can accumulate into it.
-  f.idleWeight = 1;
-  setNeutralArms(f, { preserveClavicles: true });
+  // Restrained arm/forearm follow-through; action and hand IK still run after
+  // this layer and retain their existing priority.
+  rotate(f, 7, Z, -c.shift * .0008 - c.breath * .0006);
+  rotate(f, 8, Z, c.shift * .0008 - c.breath * .0006);
+  rotate(f, 9, X, c.micro * .0006);
+  rotate(f, 10, X, -c.micro * .0006);
   // A tiny vertical settle accompanies weight transfer, never a bouncing root.
   f.hip.y += c.settle * .0007;
   return c;
